@@ -620,4 +620,203 @@ def CommonIR_SetLayoutOp
   let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
 }
 
+//===----------------------------------------------------------------------===//
+// Explicit DMA routes
+//===----------------------------------------------------------------------===//
+//
+// tile.dma is the unified spelling for the TLA DMA surface.  ``route`` names
+// the source/destination memory-space pair (for example ``gm2ub``, ``gm2l1``,
+// ``ub2l1``, ``l1tol0``, ``l0ctoub``); ``params`` carries the route-specific
+// compile-time knobs (cache policy, layout mode, quantization, ...).  The
+// Ascend lowering maps each route to the corresponding HIVM DMA operation.
+def CommonIR_DmaOp : CommonIR_Op<"dma", [MemoryEffects<[MemRead, MemWrite]>]> {
+  let summary = "Explicit DMA transfer between memory spaces";
+  let description = [{
+    Copies data along an explicit hardware DMA route.  Both operands are
+    buffers or shaped values; the route determines the pipe (MTE2/MTE3/FIX)
+    and the optional layout conversion.
+
+    Example:
+    ```mlir
+    tile.dma "gm2l1" %gm -> %l1 {params = {l2_cache_ctrl = 1 : i64}}
+         : !tile.buf<[16,32], f16, #tile.GM>, !tile.buf<[16,32], f16, #tile.L1>
+    ```
+  }];
+
+  let arguments = (ins
+    AnyType:$src,
+    AnyType:$dst,
+    StrAttr:$route,
+    OptionalAttr<DictionaryAttr>:$params
+  );
+
+  let assemblyFormat = "$route $src `->` $dst attr-dict `:` type($src) `,` type($dst)";
+}
+
+//===----------------------------------------------------------------------===//
+// Vector-register (SIMD) operations
+//===----------------------------------------------------------------------===//
+//
+// These operations form the register-level tier of CommonIR.  A tile.vreg is a
+// pure value in the vector register file; the only memory traffic is explicit
+// tile.vload / tile.vstore.  Arithmetic is expressed with tile.vop, which maps
+// 1:1 onto the AVE vector instructions (ave.hir.*) on Ascend.
+//
+// They are intentionally separate from tile.load/tile.store: those move data
+// between global memory and a memory space, whereas vload/vstore move data
+// between a UB buffer and the register file of the executing vector core.
+
+// ---------------------------------------------------------------------------
+// tile.simd_scope — region executed by the vector (SIMD/VF) core
+// ---------------------------------------------------------------------------
+def CommonIR_SimdScopeOp : CommonIR_Op<"simd_scope",
+    [SingleBlockImplicitTerminator<"YieldOp">]> {
+  let summary = "Region of register-level SIMD operations";
+  let description = [{
+    Marks a region whose operations execute as a vector function (VF) on the
+    vector core.  Register loads/stores and tile.vop arithmetic must be nested
+    inside this scope; the Ascend lowering materializes it as a scope.scope
+    carrying the HIVM vector-function markers.
+
+    Example:
+    ```mlir
+    tile.simd_scope {
+      %r = tile.vload %ub : !tile.buf<[64], f32, #tile.UB> -> !tile.vreg<64xf32>
+      %s = tile.vop "abs" (%r) : (!tile.vreg<64xf32>) -> !tile.vreg<64xf32>
+      tile.vstore %ub, %s : !tile.buf<[64], f32, #tile.UB>, !tile.vreg<64xf32>
+      tile.yield
+    }
+    ```
+  }];
+
+  let regions = (region AnyRegion:$body);
+
+  let assemblyFormat = "$body attr-dict";
+}
+
+def CommonIR_YieldOp : CommonIR_Op<"yield",
+    [Pure, Terminator, HasParent<"SimdScopeOp">]> {
+  let summary = "Terminator for tile.simd_scope";
+  let arguments = (ins);
+  let assemblyFormat = "attr-dict";
+}
+
+// ---------------------------------------------------------------------------
+// tile.vload — UB buffer -> vector register
+// ---------------------------------------------------------------------------
+def CommonIR_VLoadOp : CommonIR_Op<"vload", [MemoryEffects<[MemRead]>]> {
+  let summary = "Load a full vector register from a UB buffer";
+  let description = [{
+    Loads one vector register from a contiguous UB buffer (or subview).  The
+    result lane count is carried by the !tile.vreg type.  ``dist`` selects the
+    AVE load distribution and defaults to ``NORM``.
+
+    Example:
+    ```mlir
+    %r = tile.vload %ub {dist = "NORM"}
+         : !tile.buf<[64], f32, #tile.UB> -> !tile.vreg<64xf32>
+    ```
+  }];
+
+  let arguments = (ins
+    CommonIR_BufType:$src,
+    OptionalAttr<StrAttr>:$dist
+  );
+
+  let results = (outs CommonIR_VRegType:$result);
+
+  let assemblyFormat = "$src attr-dict `:` type($src) `->` type($result)";
+}
+
+// ---------------------------------------------------------------------------
+// tile.vstore — vector register -> UB buffer
+// ---------------------------------------------------------------------------
+def CommonIR_VStoreOp : CommonIR_Op<"vstore", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Store a full vector register into a UB buffer";
+  let description = [{
+    Stores one vector register to a contiguous UB buffer (or subview).
+    ``dist`` selects the AVE store distribution and defaults to the element
+    width (for example ``NORM_B32``).
+
+    Example:
+    ```mlir
+    tile.vstore %ub, %r
+         : !tile.buf<[64], f32, #tile.UB>, !tile.vreg<64xf32>
+    ```
+  }];
+
+  let arguments = (ins
+    CommonIR_BufType:$dst,
+    CommonIR_VRegType:$value,
+    OptionalAttr<StrAttr>:$dist
+  );
+
+  let assemblyFormat = "$dst `,` $value attr-dict `:` type($dst) `,` type($value)";
+}
+
+// ---------------------------------------------------------------------------
+// tile.vstore_mask — predicated vector register store
+// ---------------------------------------------------------------------------
+def CommonIR_VStoreMaskOp : CommonIR_Op<"vstore_mask",
+    [MemoryEffects<[MemWrite]>]> {
+  let summary = "Predicated store of a vector register into a UB buffer";
+  let description = [{
+    Stores a vector register to UB under a predicate register.  The mask is a
+    !tile.vreg with i1 element type and the same lane count as the value.
+
+    Example:
+    ```mlir
+    tile.vstore_mask %ub, %r, %m
+         : !tile.buf<[64], f32, #tile.UB>, !tile.vreg<64xf32>, !tile.vreg<64xi1>
+    ```
+  }];
+
+  let arguments = (ins
+    CommonIR_BufType:$dst,
+    CommonIR_VRegType:$value,
+    CommonIR_VRegType:$mask,
+    OptionalAttr<StrAttr>:$dist
+  );
+
+  let assemblyFormat = [{
+    $dst `,` $value `,` $mask attr-dict `:` type($dst) `,` type($value) `,` type($mask)
+  }];
+}
+
+// ---------------------------------------------------------------------------
+// tile.vop — register-level arithmetic
+// ---------------------------------------------------------------------------
+def CommonIR_VOp : CommonIR_Op<"vop", [Pure]> {
+  let summary = "Element-wise vector-register operation";
+  let description = [{
+    Applies an element-wise operation to vector-register operands.  ``kind`` is
+    a stable mnemonic (``add``, ``sub``, ``mul``, ``div``, ``max``, ``min``,
+    ``and``, ``or``, ``xor``, ``abs``, ``neg``, ``not``, ``relu``, ``sqrt``,
+    ``adds``, ``muls``, ``maxs``, ``mins``).  ``scalar_imms`` supplies the
+    compile-time scalar operand for the vector-scalar forms; it is interpreted
+    in the result element type.
+
+    Example:
+    ```mlir
+    %c = tile.vop "add" (%a, %b) : (!tile.vreg<64xf32>, !tile.vreg<64xf32>)
+                               -> !tile.vreg<64xf32>
+    %d = tile.vop "muls" (%c) {scalar_imms = [2]} : (!tile.vreg<64xf32>)
+                               -> !tile.vreg<64xf32>
+    ```
+  }];
+
+  let arguments = (ins
+    StrAttr:$kind,
+    Variadic<CommonIR_VRegType>:$inputs,
+    OptionalAttr<DenseI64ArrayAttr>:$scalar_imms,
+    OptionalAttr<StrAttr>:$mode
+  );
+
+  let results = (outs CommonIR_VRegType:$result);
+
+  let assemblyFormat = [{
+    $kind `(` $inputs `)` attr-dict `:` type($inputs) `->` type($result)
+  }];
+}
+
 #endif // TILE_IR_OPS

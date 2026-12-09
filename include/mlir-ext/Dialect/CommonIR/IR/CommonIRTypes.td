@@ -86,4 +86,44 @@ def CommonIR_TensorType : CommonIR_Type<"Tensor", "tensor"> {
   let assemblyFormat = "`<` `[` $shape `]` `,` $elementType `,` $memorySpace `>`";
 }
 
+//===----------------------------------------------------------------------===//
+// !tile.vreg<64xf32> — vector-register value
+//===----------------------------------------------------------------------===//
+
+def CommonIR_VRegType : CommonIR_Type<"VReg", "vreg"> {
+  let summary = "CommonIR vector-register value type";
+  let description = [{
+    A !tile.vreg represents a value held in a hardware vector register.  It
+    carries only the register lane count and the element type; the storage
+    location is implicitly the register file of the executing vector core.
+
+    The lane count is normally the full register width divided by the element
+    bit width (for example 64 lanes for f32 on a 2048-bit register).  A
+    !tile.vreg value is produced by tile.vload and consumed by tile.vstore or
+    tile.vop.  It is deliberately not a memory-backed type: use tile.to_tensor
+    or tile.vreg_to_tensor when a value must participate in the regular
+    Triton/linalg compute pipeline.
+
+    Example:
+    ```mlir
+    !tile.vreg<64xf32>
+    !tile.vreg<128xbf16>
+    ```
+  }];
+
+  let parameters = (ins
+    "int64_t":$lanes,
+    "mlir::Type":$elementType
+  );
+
+  let assemblyFormat = "`<` $lanes `x` $elementType `>`";
+
+  let extraClassDeclaration = [{
+    /// Total number of bits occupied by one register value.
+    int64_t getBitWidth() {
+      return getLanes() * getElementType().getIntOrFloatBitWidth();
+    }
+  }];
+}
+
 #endif // TILE_IR_TYPES

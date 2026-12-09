@@ -304,3 +304,90 @@ LogicalResult WaitFlagOp::verify() {
 LogicalResult PipeBarrierOp::verify() {
   return success();
 }
+//===----------------------------------------------------------------------===//
+// DmaOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult DmaOp::verify() {
+  if (getRoute().empty())
+    return emitOpError("route must be a non-empty string");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// SimdScopeOp / YieldOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult SimdScopeOp::verify() {
+  return success();
+}
+
+LogicalResult YieldOp::verify() {
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// VLoadOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult VLoadOp::verify() {
+  auto srcTy = getSrc().getType();
+  auto resTy = getResult().getType();
+  if (srcTy.getMemorySpace() != MemorySpace::UB)
+    return emitOpError("source buffer must live in UB");
+  if (srcTy.getElementType() != resTy.getElementType())
+    return emitOpError("result element type must match the source element type");
+  if (resTy.getLanes() <= 0)
+    return emitOpError("result register must have a positive lane count");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// VStoreOp / VStoreMaskOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult VStoreOp::verify() {
+  auto dstTy = getDst().getType();
+  auto valTy = getValue().getType();
+  if (dstTy.getMemorySpace() != MemorySpace::UB)
+    return emitOpError("destination buffer must live in UB");
+  if (dstTy.getElementType() != valTy.getElementType())
+    return emitOpError("value element type must match the destination element type");
+  if (valTy.getLanes() <= 0)
+    return emitOpError("value register must have a positive lane count");
+  return success();
+}
+
+LogicalResult VStoreMaskOp::verify() {
+  auto dstTy = getDst().getType();
+  auto valTy = getValue().getType();
+  auto maskTy = getMask().getType();
+  if (dstTy.getMemorySpace() != MemorySpace::UB)
+    return emitOpError("destination buffer must live in UB");
+  if (dstTy.getElementType() != valTy.getElementType())
+    return emitOpError("value element type must match the destination element type");
+  if (valTy.getLanes() <= 0)
+    return emitOpError("value register must have a positive lane count");
+  if (!maskTy.getElementType().isInteger(1))
+    return emitOpError("mask register must have i1 element type");
+  if (maskTy.getLanes() != valTy.getLanes())
+    return emitOpError("mask and value registers must have the same lane count");
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+// VOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult VOp::verify() {
+  auto resTy = getResult().getType();
+  for (Value input : getInputs()) {
+    auto inTy = cast<VRegType>(input.getType());
+    if (inTy != resTy)
+      return emitOpError("all inputs and the result must have the same "
+                         "vector-register type");
+  }
+  if (getScalarImms() && getScalarImms()->size() != 1)
+    return emitOpError("scalar_imms must contain exactly one value");
+  return success();
+}
