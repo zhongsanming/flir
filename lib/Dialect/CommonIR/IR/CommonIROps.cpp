@@ -53,6 +53,58 @@ LogicalResult VStoreOp::verify() {
   return verifySimdAccess(*this, getDst().getType(), getValue().getType());
 }
 
+static LogicalResult verifySimdMask(Operation *op, RankedTensorType data,
+                                    RankedTensorType mask) {
+  if (!op->getParentOfType<SimdScopeOp>())
+    return op->emitOpError("requires an enclosing tile.simd_scope");
+  if (mask.getRank() != 1 || !mask.hasStaticShape() ||
+      !mask.getElementType().isInteger(1))
+    return op->emitOpError("mask must be a rank-one static i1 tensor");
+  if (data.getShape() != mask.getShape())
+    return op->emitOpError("mask shape must match the data tensor");
+  return success();
+}
+
+LogicalResult VLoadMaskOp::verify() {
+  auto dataTy = getResult().getType();
+  if (failed(verifySimdAccess(*this, getSrc().getType(), dataTy)))
+    return failure();
+  return verifySimdMask(*this, dataTy, getMask().getType());
+}
+
+LogicalResult VStoreMaskOp::verify() {
+  auto dataTy = getValue().getType();
+  if (failed(verifySimdAccess(*this, getDst().getType(), dataTy)))
+    return failure();
+  return verifySimdMask(*this, dataTy, getMask().getType());
+}
+
+LogicalResult VIntlvOp::verify() {
+  if (!(*this)->getParentOfType<SimdScopeOp>())
+    return emitOpError("requires an enclosing tile.simd_scope");
+  auto ty0 = getLhs().getType();
+  auto ty1 = getRhs().getType();
+  if (ty0 != ty1 || ty0 != getResult(0).getType() ||
+      ty0 != getResult(1).getType())
+    return emitOpError("operands and results must have the same type");
+  if (ty0.getRank() != 1 || !ty0.hasStaticShape())
+    return emitOpError("interleave operands must be rank-one static tensors");
+  return success();
+}
+
+LogicalResult VDeIntlvOp::verify() {
+  if (!(*this)->getParentOfType<SimdScopeOp>())
+    return emitOpError("requires an enclosing tile.simd_scope");
+  auto ty0 = getLhs().getType();
+  auto ty1 = getRhs().getType();
+  if (ty0 != ty1 || ty0 != getResult(0).getType() ||
+      ty0 != getResult(1).getType())
+    return emitOpError("operands and results must have the same type");
+  if (ty0.getRank() != 1 || !ty0.hasStaticShape())
+    return emitOpError("deinterleave operands must be rank-one static tensors");
+  return success();
+}
+
 LogicalResult AllocOp::verify() {
   return success();
 }
