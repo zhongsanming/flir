@@ -14,6 +14,7 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
@@ -314,12 +315,241 @@ LogicalResult GmOffsetOp::verify() {
 // CopyOp
 //===----------------------------------------------------------------------===//
 
+static bool isOnChipSpace(MemorySpace space) {
+  switch (space) {
+  case MemorySpace::L1:
+  case MemorySpace::UB:
+  case MemorySpace::L0A:
+  case MemorySpace::L0B:
+  case MemorySpace::L0C:
+  case MemorySpace::BT:
+  case MemorySpace::FB:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isBaseGMView(Type type) {
+  auto view = dyn_cast<mlir::tv::TensorViewType>(type);
+  return view && !view.getEncoding();
+}
+
+static std::optional<MemorySpace> getEndpointSpace(Value value) {
+  if (auto buf = dyn_cast<BufType>(value.getType()))
+    return buf.getMemorySpace();
+  if (isBaseGMView(value.getType()))
+    return MemorySpace::GM;
+  return std::nullopt;
+}
+
+static bool isBufferOrViewEndpoint(Value value) {
+  return isa<BufType>(value.getType()) || isBaseGMView(value.getType());
+}
+
+static Type getEndpointElementType(Type type) {
+  if (auto buf = dyn_cast<BufType>(type))
+    return buf.getElementType();
+  if (auto view = dyn_cast<mlir::tv::TensorViewType>(type))
+    return view.getElementType();
+  if (auto shaped = dyn_cast<ShapedType>(type))
+    return shaped.getElementType();
+  return Type();
+}
+
+static std::optional<ArrayRef<int64_t>> getEndpointShape(Type type) {
+  if (auto buf = dyn_cast<BufType>(type))
+    return buf.getShape();
+  if (auto view = dyn_cast<mlir::tv::TensorViewType>(type))
+    return view.getShape();
+  if (auto shaped = dyn_cast<ShapedType>(type))
+    if (shaped.hasRank())
+      return shaped.getShape();
+  return std::nullopt;
+}
+
+static bool sameShape(ArrayRef<int64_t> a, ArrayRef<int64_t> b) {
+  return a.size() == b.size() && a == b;
+}
+
+static std::string spaceName(MemorySpace space) {
+  return stringifyMemorySpace(space).str();
+}
+
+static bool isGMRouteSrc(MemorySpace s) { return s == MemorySpace::GM; }
+
+static bool supportedDmaRoute(MemorySpace src, MemorySpace dst) {
+  if (src == MemorySpace::GM)
+    return dst == MemorySpace::UB || dst == MemorySpace::L1;
+  if (dst == MemorySpace::GM)
+    return src == MemorySpace::UB || src == MemorySpace::L0C;
+  if (src == MemorySpace::UB && dst == MemorySpace::L1)
+    return true;
+  if (src == MemorySpace::L1 &&
+      (dst == MemorySpace::UB || dst == MemorySpace::L0A ||
+       dst == MemorySpace::L0B || dst == MemorySpace::BT))
+    return true;
+  if (src == MemorySpace::L0C &&
+      (dst == MemorySpace::UB || dst == MemorySpace::L1))
+    return true;
+  // Existing local copy compatibility.
+  return src == MemorySpace::UB && dst == MemorySpace::UB;
+}
+
+static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
+                                   MemorySpace dstSpace) {
+  auto fail = [&](Twine msg) {
+    return op.emitOpError() << msg;
+  };
+  if (!supportedDmaRoute(srcSpace, dstSpace))
+    return fail("unsupported DMA copy route ")
+           << spaceName(srcSpace) << " -> " << spaceName(dstSpace)
+           << "; supported routes are GM<->UB, GM<->L1, UB<->L1, "
+              "UB->GM, L1->L0A/B, L1->BT, L0C->GM/UB/L1";
+
+  auto cachePolicyAttr = op.getCachePolicyAttr();
+  auto mxScale = op.getMxScaleAttr();
+  auto biasLenAttr = op.getBiasLenAttr();
+  auto atomicAttr = op.getAtomicAttr();
+  auto fixpipeAttr = op.getFixpipeAttr();
+  Value quantScale = op.getQuantScale();
+
+  auto has = [](auto attr) { return static_cast<bool>(attr); };
+
+  if (!op.getPredication().empty())
+    return fail("predication is only supported on the legacy pointer-tensor "
+                "path, not on DMA buffer/view routes");
+
+  const bool gmToL1 = srcSpace == MemorySpace::GM && dstSpace == MemorySpace::L1;
+  const bool gmLoad = srcSpace == MemorySpace::GM &&
+                      (dstSpace == MemorySpace::UB || dstSpace == MemorySpace::L1);
+
+  if (cachePolicyAttr && !gmLoad)
+    return fail("cache_policy applies only to GM->UB and GM->L1 nd2nz routes");
+  if (mxScale && !gmToL1)
+    return fail("mx_scale applies only to GM->L1");
+  if (mxScale && gmToL1) {
+    if (cachePolicyAttr)
+      return fail("mx_scale and cache_policy are mutually exclusive on GM->L1");
+  }
+  if (cachePolicyAttr && gmToL1 && mxScale)
+    return fail("mx_scale and cache_policy are mutually exclusive on GM->L1");
+  if (cachePolicyAttr && srcSpace == MemorySpace::GM &&
+      dstSpace == MemorySpace::UB &&
+      cachePolicyAttr.getValue() == L2CachePolicy::NoAllocate)
+    return fail("cache_policy=no_allocate is not supported on GM->UB");
+  if (op.getTransposeAttr() &&
+      !(srcSpace == MemorySpace::L1 &&
+        (dstSpace == MemorySpace::L0A || dstSpace == MemorySpace::L0B)))
+    return fail("transpose applies only to L1->L0A/B");
+  if (biasLenAttr && !(srcSpace == MemorySpace::L1 && dstSpace == MemorySpace::BT))
+    return fail("bias_len applies only to L1->BT");
+  if (srcSpace == MemorySpace::L1 && dstSpace == MemorySpace::BT) {
+    if (!biasLenAttr)
+      return fail("L1->BT requires a static bias_len attribute");
+    int64_t n = biasLenAttr.getInt();
+    if (n < 1 || n > 1024)
+      return fail("bias_len must be in [1, 1024]");
+  }
+  if (atomicAttr && !(srcSpace == MemorySpace::UB && dstSpace == MemorySpace::GM))
+    return fail("atomic applies only to UB->GM");
+
+  const bool fixpipeRoute = srcSpace == MemorySpace::L0C &&
+                            (dstSpace == MemorySpace::GM ||
+                             dstSpace == MemorySpace::UB ||
+                             dstSpace == MemorySpace::L1);
+  if ((fixpipeAttr || quantScale) && !fixpipeRoute)
+    return fail("fixpipe parameters and quant_scale apply only to "
+                "L0C->GM/UB/L1");
+
+  auto srcElem = getEndpointElementType(op.getSrc().getType());
+  auto dstElem = getEndpointElementType(op.getDst().getType());
+  bool btConversion = srcSpace == MemorySpace::L1 &&
+                      dstSpace == MemorySpace::BT;
+  if (!fixpipeRoute && !btConversion && srcElem != dstElem)
+    return fail("source and destination element types must match for this route");
+  if (fixpipeRoute) {
+    if (!srcElem || !srcElem.isF32() && !srcElem.isInteger(32))
+      return fail("L0C fixpipe source must be f32 or i32");
+  }
+
+  if (fixpipeRoute) {
+    if (auto fp = fixpipeAttr) {
+      if (fp.getDmaMode() && dstSpace != MemorySpace::UB && dstSpace != MemorySpace::GM && dstSpace != MemorySpace::L1)
+        return fail("invalid dma_mode destination space");
+      // Rank consistency for explicit dma_mode. Destination shape is known for
+      // buffers/views; logical L0C shape may require an explicit override.
+      auto dstShape = getEndpointShape(op.getDst().getType());
+      if (fp.getDmaMode() && dstShape) {
+        auto mode = fp.getDmaMode().getValue();
+        if (mode == DmaMode::NZ2NZ && dstShape->size() != 4)
+          return fail("dma_mode=Nz2NZ requires a rank-4 fractal destination");
+        if ((mode == DmaMode::NZ2ND || mode == DmaMode::NZ2DN) &&
+            dstShape->size() != 2)
+          return fail("dma_mode=Nz2ND/Nz2DN requires a rank-2 destination");
+      }
+      bool isL0CToL1 = dstSpace == MemorySpace::L1;
+      bool isL0CToUB = dstSpace == MemorySpace::UB;
+      if ((fp.getSplitChannels() || fp.getPadC0()) && !isL0CToL1)
+        return fail("split_channels and pad_c0 apply only to L0C->L1");
+      if ((fp.getUbSplit() || fp.getUbSubBlock()) && !isL0CToUB)
+        return fail("ub_split and ub_sub_block apply only to L0C->UB");
+      if (fp.getUbSplit() && fp.getUbSubBlock() &&
+          fp.getUbSplit().getValue() != UBSplitMode::Single)
+        return fail("ub_sub_block cannot be combined with a split ub_split");
+    }
+    if (quantScale) {
+      if (!srcElem || !srcElem.isF32())
+        return fail("quant_scale is supported only for f32 L0C sources");
+      if (auto fp = fixpipeAttr) {
+        if (!fp.getPreQuant())
+          return fail("quant_scale requires a derived pre_quant mode");
+        auto pq = fp.getPreQuant().getValue();
+        if (pq != PreQuantMode::QF322F16Pre &&
+            pq != PreQuantMode::QF322BF16Pre &&
+            pq != PreQuantMode::QF322F32Pre)
+          return fail("quant_scale in v1 requires a QF* pre_quant mode");
+      } else {
+        return fail("quant_scale requires fixpipe pre_quant metadata");
+      }
+    }
+  }
+  return success();
+}
+
 LogicalResult CopyOp::verify() {
   if (failed(rejectPredicateBufferAccess(*this, getSrc(), "source")) ||
       failed(rejectPredicateBufferAccess(*this, getDst(), "destination")))
     return failure();
   if (getPredication().size() > 2)
     return emitOpError("expected at most a mask and a fill value");
+
+  auto isGMBuffer = [](Value v) {
+    auto buf = dyn_cast<BufType>(v.getType());
+    return buf && buf.getMemorySpace() == MemorySpace::GM;
+  };
+  if (isGMBuffer(getSrc()) || isGMBuffer(getDst()))
+    return emitOpError("GM copy endpoint must be a base !tv.tensor_view, not a "
+                       "GM !tile.buf; GM buffers cannot be tile.alloc'd");
+  bool srcDma = isBufferOrViewEndpoint(getSrc());
+  bool dstDma = isBufferOrViewEndpoint(getDst());
+  if (srcDma && dstDma) {
+    auto srcSpace = getEndpointSpace(getSrc());
+    auto dstSpace = getEndpointSpace(getDst());
+    if (!srcSpace || !dstSpace)
+      return emitOpError("DMA copy requires a local !tile.buf endpoint or a "
+                         "base !tv.tensor_view GM endpoint");
+    if (auto res = verifyDmaCopy(*this, *srcSpace, *dstSpace); failed(res))
+      return failure();
+    return success();
+  }
+
+  // DMA-only attributes are not valid on the legacy pointer paths.
+  if (getCachePolicyAttr() || getMxScaleAttr() || getBiasLenAttr() ||
+      getAtomicAttr() || getFixpipeAttr() || getQuantScale())
+    return emitOpError("DMA copy attributes/operands require buffer or "
+                       "base tensor_view endpoints");
+
   if (!getMask())
     return success();
   auto src = dyn_cast<BufType>(getSrc().getType());
@@ -344,6 +574,75 @@ LogicalResult CopyOp::verify() {
       return emitOpError("other must match the buffer shape and element type");
   }
   return success();
+}
+
+// Custom assembly format preserves the legacy tile.copy syntax and adds an
+// optional quant_scale(%q : f32) group for fixpipe routes.
+ParseResult CopyOp::parse(OpAsmParser &parser, OperationState &result) {
+  OpAsmParser::UnresolvedOperand src, dst;
+  if (parser.parseOperand(src) || parser.parseArrow() ||
+      parser.parseOperand(dst))
+    return failure();
+
+  SmallVector<OpAsmParser::UnresolvedOperand, 2> predOperands;
+  SmallVector<Type, 2> predTypes;
+  if (succeeded(parser.parseOptionalKeyword("mask"))) {
+    OpAsmParser::UnresolvedOperand mask;
+    Type maskTy;
+    if (parser.parseOperand(mask) || parser.parseColonType(maskTy))
+      return failure();
+    predOperands.push_back(mask);
+    predTypes.push_back(maskTy);
+    if (succeeded(parser.parseOptionalKeyword("other"))) {
+      OpAsmParser::UnresolvedOperand other;
+      Type otherTy;
+      if (parser.parseOperand(other) || parser.parseColonType(otherTy))
+        return failure();
+      predOperands.push_back(other);
+      predTypes.push_back(otherTy);
+    }
+  }
+
+  OpAsmParser::UnresolvedOperand quantScale;
+  Type quantScaleTy;
+  bool hasQuantScale = succeeded(parser.parseOptionalKeyword("quant_scale"));
+  if (hasQuantScale) {
+    if (parser.parseLParen() || parser.parseOperand(quantScale) ||
+        parser.parseColonType(quantScaleTy) || parser.parseRParen())
+      return failure();
+  }
+
+  if (parser.parseOptionalAttrDict(result.attributes) || parser.parseColon())
+    return failure();
+  Type srcTy, dstTy;
+  if (parser.parseType(srcTy) || parser.parseComma() || parser.parseType(dstTy))
+    return failure();
+
+  if (parser.resolveOperand(src, srcTy, result.operands) ||
+      parser.resolveOperand(dst, dstTy, result.operands) ||
+      parser.resolveOperands(predOperands, predTypes,
+                             parser.getCurrentLocation(), result.operands))
+    return failure();
+  if (hasQuantScale &&
+      parser.resolveOperand(quantScale, quantScaleTy, result.operands))
+    return failure();
+  result.addAttribute("operandSegmentSizes",
+                      parser.getBuilder().getDenseI32ArrayAttr(
+                          {1, 1, static_cast<int32_t>(predOperands.size()),
+                           hasQuantScale ? 1 : 0}));
+  return success();
+}
+
+void CopyOp::print(OpAsmPrinter &p) {
+  p << ' ' << getSrc() << " -> " << getDst();
+  if (Value mask = getMask())
+    p << " mask " << mask << " : " << mask.getType();
+  if (Value other = getOther())
+    p << " other " << other << " : " << other.getType();
+  if (Value qs = getQuantScale())
+    p << " quant_scale(" << qs << " : " << qs.getType() << ")";
+  p.printOptionalAttrDict((*this)->getAttrs(), {"operandSegmentSizes"});
+  p << " : " << getSrc().getType() << ", " << getDst().getType();
 }
 
 //===----------------------------------------------------------------------===//

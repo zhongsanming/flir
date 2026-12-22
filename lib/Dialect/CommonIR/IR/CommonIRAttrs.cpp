@@ -5,10 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-//
-// This file implements CommonIR attribute custom methods.
-//
-//===----------------------------------------------------------------------===//
 
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 

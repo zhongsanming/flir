@@ -45,8 +45,99 @@ def CommonIR_MemorySpace : I64EnumAttr<
     I64EnumAttrCase<"Shared",   7, "shared">,
     I64EnumAttrCase<"Local",    8, "local">,
     I64EnumAttrCase<"Register", 9, "register">,
+    I64EnumAttrCase<"BT",      10, "bt">,
+    I64EnumAttrCase<"FB",      11, "fb">,
   ]> {
   let cppNamespace = "::mlir::triton::tile";
+}
+
+//===----------------------------------------------------------------------===//
+// DMA copy route enums
+//===----------------------------------------------------------------------===//
+
+def CommonIR_L2CachePolicy : I64EnumAttr<
+  "L2CachePolicy", "CommonIR GM L2 cache policy", [
+    I64EnumAttrCase<"Default",     0, "default">,
+    I64EnumAttrCase<"EvictFirst",  1, "evict_first">,
+    I64EnumAttrCase<"EvictLast",   2, "evict_last">,
+    I64EnumAttrCase<"NoAllocate",  3, "no_allocate">,
+  ]> {
+  let cppNamespace = "::mlir::triton::tile";
+}
+
+def CommonIR_DmaMode : I64EnumAttr<
+  "DmaMode", "CommonIR fixpipe DMA mode", [
+    I64EnumAttrCase<"NZ2NZ", 0, "nz2nz">,
+    I64EnumAttrCase<"NZ2ND", 1, "nz2nd">,
+    I64EnumAttrCase<"NZ2DN", 2, "nz2dn">,
+  ]> {
+  let cppNamespace = "::mlir::triton::tile";
+}
+
+def CommonIR_PreQuantMode : I64EnumAttr<
+  "PreQuantMode", "CommonIR fixpipe pre-quant mode", [
+    I64EnumAttrCase<"NoQuant",       0, "no_quant">,
+    I64EnumAttrCase<"F322F16",       1, "f322f16">,
+    I64EnumAttrCase<"F322BF16",      2, "f322bf16">,
+    I64EnumAttrCase<"S322I8",        3, "s322i8">,
+    I64EnumAttrCase<"QF322F16Pre",   4, "qf322f16_pre">,
+    I64EnumAttrCase<"QF322BF16Pre",  5, "qf322bf16_pre">,
+    I64EnumAttrCase<"QF322F32Pre",   6, "qf322f32_pre">,
+  ]> {
+  let cppNamespace = "::mlir::triton::tile";
+}
+
+def CommonIR_ReluMode : I64EnumAttr<
+  "ReluMode", "CommonIR fixpipe relu mode", [
+    I64EnumAttrCase<"None",      0, "none">,
+    I64EnumAttrCase<"Relu",      1, "relu">,
+    I64EnumAttrCase<"LeakyRelu", 2, "leaky_relu">,
+    I64EnumAttrCase<"Prelu",     3, "prelu">,
+  ]> {
+  let cppNamespace = "::mlir::triton::tile";
+}
+
+def CommonIR_UBSplitMode : I64EnumAttr<
+  "UBSplitMode", "CommonIR fixpipe UB split mode", [
+    I64EnumAttrCase<"Single",      0, "single">,
+    I64EnumAttrCase<"RowSplit",    1, "row_split">,
+    I64EnumAttrCase<"ColumnSplit", 2, "column_split">,
+  ]> {
+  let cppNamespace = "::mlir::triton::tile";
+}
+
+def CommonIR_SubBlock : I64EnumAttr<
+  "SubBlock", "CommonIR fixpipe UB sub-block", [
+    I64EnumAttrCase<"Sub0", 0, "sub0">,
+    I64EnumAttrCase<"Sub1", 1, "sub1">,
+  ]> {
+  let cppNamespace = "::mlir::triton::tile";
+}
+
+def CommonIR_AtomicKind : I64EnumAttr<
+  "AtomicKind", "CommonIR store atomic kind", [
+    I64EnumAttrCase<"None", 0, "none">,
+    I64EnumAttrCase<"Add",  1, "add">,
+    I64EnumAttrCase<"Max",  2, "max">,
+    I64EnumAttrCase<"Min",  3, "min">,
+  ]> {
+  let cppNamespace = "::mlir::triton::tile";
+}
+
+// #tile.fixpipe<dma_mode = nz2nz, pre_quant = no_quant, relu = none,
+//               split_channels = false, pad_c0 = true,
+//               ub_split = single, ub_sub_block = sub0>
+def CommonIR_FixpipeParamsAttr : CommonIR_Attr<"FixpipeParams", "fixpipe"> {
+  let summary = "Fixpipe route parameters grouped on tile.copy";
+  let parameters = (ins
+    OptionalParameter<"::mlir::triton::tile::DmaModeAttr">:$dma_mode,
+    OptionalParameter<"::mlir::triton::tile::PreQuantModeAttr">:$pre_quant,
+    OptionalParameter<"::mlir::triton::tile::ReluModeAttr">:$relu,
+    OptionalParameter<"::mlir::BoolAttr">:$split_channels,
+    OptionalParameter<"::mlir::BoolAttr">:$pad_c0,
+    OptionalParameter<"::mlir::triton::tile::UBSplitModeAttr">:$ub_split,
+    OptionalParameter<"::mlir::triton::tile::SubBlockAttr">:$ub_sub_block);
+  let hasCustomAssemblyFormat = 1;
 }
 
 //===----------------------------------------------------------------------===//

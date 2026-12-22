@@ -245,18 +245,26 @@ def CommonIR_GmOffsetOp : CommonIR_Op<"gm_offset", [Pure, SameVariadicOperandSiz
 // ---------------------------------------------------------------------------
 // tile.copy — Copy data between memory regions with layout conversion
 // ---------------------------------------------------------------------------
-def CommonIR_CopyOp : CommonIR_Op<"copy", [MemoryEffects<[MemRead, MemWrite]>]> {
+def CommonIR_CopyOp : CommonIR_Op<"copy", [
+    MemoryEffects<[MemRead, MemWrite]>, AttrSizedOperandSegments]> {
   let summary = "Copy data between memory regions with optional layout conversion";
   let description = [{
     Copies data from source to destination, optionally performing layout
-    conversion (e.g., ND→NZ for Cube operands) and transpose. A pointer-tensor
-    copy can supply a per-element i1 mask. A masked read fills excluded
-    lanes with other (zero by default); a masked write leaves them untouched.
+    conversion (e.g., ND→NZ for Cube operands) and transpose. Local endpoints are
+    !tile.buf values; GM endpoints use a base !tv.tensor_view. A pointer-tensor
+    copy can supply a per-element i1 mask. A masked read fills excluded lanes
+    with other (zero by default); a masked write leaves them untouched.
+
+    Fixpipe routes carry a #tile.fixpipe<...> attribute and an optional f32
+    quant_scale operand. Legacy IR without the operand keeps its old syntax.
 
     Example:
     ```mlir
-    tile.copy %src → %dst {engine=#tile.mte2, src_layout=#tile.nd,
-               dst_layout=#tile.nz<16,16>, transpose=true}
+    tile.copy %src -> %dst {engine = 2 : i64, transpose = true}
+      : !tile.buf<[64], f32, ub>, !tile.buf<[64], f32, l1>
+    tile.copy %src -> %dst quant_scale(%q : f32)
+      {fixpipe = #tile.fixpipe<dma_mode = nz2nd>}
+      : !tile.buf<[16, 16], f32, l0c>, !tv.tensor_view<16x16xf32, strides=[16, 1]>
     ```
   }];
 
@@ -264,15 +272,40 @@ def CommonIR_CopyOp : CommonIR_Op<"copy", [MemoryEffects<[MemRead, MemWrite]>]> 
     AnyType:$src,
     AnyType:$dst,
     Variadic<TT_Tensor>:$predication,
+    Optional<F32>:$quant_scale,
     OptionalAttr<CommonIR_Engine>:$engine,
     OptionalAttr<CommonIR_Layout>:$src_layout,
     OptionalAttr<CommonIR_NZLayoutAttr>:$dst_nz_layout,
     OptionalAttr<UnitAttr>:$transpose,
-    OptionalAttr<StrAttr>:$comment
+    OptionalAttr<StrAttr>:$comment,
+    OptionalAttr<CommonIR_L2CachePolicy>:$cache_policy,
+    OptionalAttr<UnitAttr>:$mx_scale,
+    OptionalAttr<I64Attr>:$bias_len,
+    OptionalAttr<CommonIR_AtomicKind>:$atomic,
+    OptionalAttr<CommonIR_FixpipeParamsAttr>:$fixpipe
   );
 
-  // The trailing values are ordered as [mask, fill]; old generic IR with
-  // just src and dst needs no operand-segment attribute.
+  // Operand groups are [predication (legacy mask/fill), quant_scale (fixpipe)].
+  // Keep builders for the original unpredicated operation source compatible.
+  let builders = [
+    OpBuilder<(ins "Value":$src, "Value":$dst,
+      "EngineAttr":$engine, "LayoutAttr":$srcLayout, "NZLayoutAttr":$dstLayout,
+      "UnitAttr":$transpose, "StringAttr":$comment), [{
+    build($_builder, $_state, src, dst, ValueRange{}, Value{},
+          engine, srcLayout, dstLayout, transpose, comment,
+          L2CachePolicyAttr(), UnitAttr(), IntegerAttr(), AtomicKindAttr(),
+          FixpipeParamsAttr());
+  }]>,
+    OpBuilder<(ins "Value":$src, "Value":$dst, "ValueRange":$predication,
+      "EngineAttr":$engine, "LayoutAttr":$srcLayout, "NZLayoutAttr":$dstLayout,
+      "UnitAttr":$transpose, "StringAttr":$comment), [{
+    build($_builder, $_state, src, dst, predication, Value{},
+          engine, srcLayout, dstLayout, transpose, comment,
+          L2CachePolicyAttr(), UnitAttr(), IntegerAttr(), AtomicKindAttr(),
+          FixpipeParamsAttr());
+  }]>
+  ];
+
   let extraClassDeclaration = [{
     ::mlir::Value getMask() {
       return getPredication().empty() ? ::mlir::Value() : getPredication().front();
@@ -281,17 +314,7 @@ def CommonIR_CopyOp : CommonIR_Op<"copy", [MemoryEffects<[MemRead, MemWrite]>]> 
       return getPredication().size() < 2 ? ::mlir::Value() : getPredication()[1];
     }
   }];
-  // Keep builders for the original unpredicated operation source compatible.
-  let builders = [OpBuilder<(ins "Value":$src, "Value":$dst,
-      "EngineAttr":$engine, "LayoutAttr":$srcLayout, "NZLayoutAttr":$dstLayout,
-      "UnitAttr":$transpose, "StringAttr":$comment), [{
-    build($_builder, $_state, src, dst, ValueRange{}, engine, srcLayout,
-          dstLayout, transpose, comment);
-  }]>];
-
-  let assemblyFormat = [{
-    $src `->` $dst custom<CopyPredication>($predication, type($predication)) attr-dict `:` type($src) `,` type($dst)
-  }];
+  let hasCustomAssemblyFormat = 1;
 }
 
 // ---------------------------------------------------------------------------
