@@ -14,7 +14,7 @@
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
@@ -331,7 +331,7 @@ static bool isOnChipSpace(MemorySpace space) {
 }
 
 static bool isBaseGMView(Type type) {
-  auto view = dyn_cast<mlir::tv::TensorViewType>(type);
+  auto view = dyn_cast<mlir::triton::tv::TensorViewType>(type);
   return view && !view.getEncoding();
 }
 
@@ -350,7 +350,7 @@ static bool isBufferOrViewEndpoint(Value value) {
 static Type getEndpointElementType(Type type) {
   if (auto buf = dyn_cast<BufType>(type))
     return buf.getElementType();
-  if (auto view = dyn_cast<mlir::tv::TensorViewType>(type))
+  if (auto view = dyn_cast<mlir::triton::tv::TensorViewType>(type))
     return view.getElementType();
   if (auto shaped = dyn_cast<ShapedType>(type))
     return shaped.getElementType();
@@ -360,7 +360,7 @@ static Type getEndpointElementType(Type type) {
 static std::optional<ArrayRef<int64_t>> getEndpointShape(Type type) {
   if (auto buf = dyn_cast<BufType>(type))
     return buf.getShape();
-  if (auto view = dyn_cast<mlir::tv::TensorViewType>(type))
+  if (auto view = dyn_cast<mlir::triton::tv::TensorViewType>(type))
     return view.getShape();
   if (auto shaped = dyn_cast<ShapedType>(type))
     if (shaped.hasRank())

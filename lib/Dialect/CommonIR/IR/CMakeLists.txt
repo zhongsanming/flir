@@ -13,5 +13,5 @@ add_triton_library(CommonIRIR
   MLIRIR
   MLIRLLVMDialect
   TritonIR
-  BiShengIRTensorViewDialect
+  TensorViewIR
 )
