@@ -19,6 +19,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "triton/Tools/Sys/GetEnv.hpp"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include <cstdint>
@@ -370,6 +371,73 @@ static std::optional<ArrayRef<int64_t>> getEndpointShape(Type type) {
   return std::nullopt;
 }
 
+static std::optional<unsigned> getFoldWidth(Type type) {
+  if (auto intTy = dyn_cast<IntegerType>(type))
+    return intTy.getWidth();
+  if (type.isIndex())
+    return IndexType::kInternalStorageBitWidth;
+  return std::nullopt;
+}
+
+static std::optional<APInt> foldConstantAPInt(Value value,
+                                              unsigned depth = 0) {
+  if (!value || depth > 8)
+    return std::nullopt;
+  Operation *def = value.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  StringRef name = def->getName().getStringRef();
+  if (name == "arith.constant") {
+    if (auto intAttr = dyn_cast_or_null<IntegerAttr>(def->getAttr("value"))) {
+      APInt bits = intAttr.getValue();
+      if (auto width = getFoldWidth(value.getType());
+          width && bits.getBitWidth() != *width)
+        bits = bits.sextOrTrunc(*width);
+      return bits;
+    }
+  }
+  if (def->getNumOperands() != 1)
+    return std::nullopt;
+  if (name != "arith.index_cast" && name != "arith.index_castui" &&
+      name != "arith.extsi" && name != "arith.extui" &&
+      name != "arith.trunci")
+    return std::nullopt;
+  auto operand = foldConstantAPInt(def->getOperand(0), depth + 1);
+  auto width = getFoldWidth(value.getType());
+  if (!operand || !width)
+    return std::nullopt;
+  if (name == "arith.trunci")
+    return operand->trunc(*width);
+  if (name == "arith.extsi" || name == "arith.index_cast")
+    return operand->sextOrTrunc(*width);
+  return operand->zextOrTrunc(*width);
+}
+
+static std::optional<int64_t> foldConstantInt(Value value) {
+  auto bits = foldConstantAPInt(value);
+  if (!bits)
+    return std::nullopt;
+  return bits->sextOrTrunc(64).getSExtValue();
+}
+
+static std::optional<int64_t> getStaticTensorViewStride(Value endpoint,
+                                                         unsigned dim) {
+  auto viewTy = dyn_cast<mlir::triton::tv::TensorViewType>(
+      endpoint.getType());
+  if (!viewTy)
+    return std::nullopt;
+  auto strides = viewTy.getStrides();
+  if (dim < strides.size() && !ShapedType::isDynamic(strides[dim]))
+    return strides[dim];
+  if (auto makeView = endpoint.getDefiningOp<mlir::triton::tv::MakeTensorViewOp>()) {
+    auto strideOperands = makeView.getStrides();
+    if (dim < strideOperands.size())
+      if (auto folded = foldConstantInt(strideOperands[dim]))
+        return folded;
+  }
+  return std::nullopt;
+}
+
 static bool sameShape(ArrayRef<int64_t> a, ArrayRef<int64_t> b) {
   if (a.size() != b.size())
     return false;
@@ -616,6 +684,31 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
     return success();
   };
 
+  auto requireContiguousLastDim = [&](Value endpoint,
+                                      StringRef route) -> LogicalResult {
+    auto viewTy = dyn_cast<mlir::triton::tv::TensorViewType>(
+        endpoint.getType());
+    if (!viewTy || viewTy.getShape().empty())
+      return success();
+    unsigned lastDim = viewTy.getShape().size() - 1;
+    auto stride = getStaticTensorViewStride(endpoint, lastDim);
+    if (stride && *stride != 1)
+      return fail(route) << " requires a contiguous last dimension (stride 1) "
+                             "on the GM tensor_view, got stride "
+                          << *stride;
+    return success();
+  };
+  if (srcSpace == MemorySpace::GM && dstSpace == MemorySpace::UB) {
+    if (failed(requireContiguousLastDim(op.getSrc(), "GM->UB")))
+      return failure();
+  } else if (srcSpace == MemorySpace::UB && dstSpace == MemorySpace::GM) {
+    if (failed(requireContiguousLastDim(op.getDst(), "UB->GM")))
+      return failure();
+  } else if (srcSpace == MemorySpace::GM && dstSpace == MemorySpace::L1) {
+    if (failed(requireContiguousLastDim(op.getSrc(), "GM->L1")))
+      return failure();
+  }
+
   if ((srcSpace == MemorySpace::GM && dstSpace == MemorySpace::UB) ||
       (srcSpace == MemorySpace::UB && dstSpace == MemorySpace::GM) ||
       (srcSpace == MemorySpace::UB && dstSpace == MemorySpace::L1) ||
@@ -676,14 +769,33 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
       (dstSpace == MemorySpace::L0A || dstSpace == MemorySpace::L0B)) {
     if (!srcElem || !isF16OrBF16OrF32(srcElem))
       return fail("L1->L0A/B copies require f16, bf16, or f32 element types");
-    auto isL12L0Shape = [](ArrayRef<int64_t> shape) {
-      return (shape.size() == 2 || shape.size() == 4) &&
-             isStaticPositiveShape(shape, 2, 4);
+    auto c0 = getNd2NzC0(srcElem);
+    auto isL12L0Shape = [&](ArrayRef<int64_t> shape) {
+      if ((shape.size() != 2 && shape.size() != 4) ||
+          !isStaticPositiveShape(shape, 2, 4))
+        return false;
+      if (shape.size() == 4)
+        return c0 && shape[2] == 16 && shape[3] == *c0;
+      return true;
     };
     if (!srcShape || !dstShape || !isL12L0Shape(*srcShape) ||
         !isL12L0Shape(*dstShape))
       return fail("L1->L0A/B requires static positive rank-2 or rank-4 source "
-                  "and destination shapes");
+                  "and destination shapes with (16, C0) inner dimensions for "
+                  "rank-4 views");
+    int64_t mn = 0, k = 0;
+    if (dstShape->size() == 4) {
+      mn = (*dstShape)[1] * (*dstShape)[2];
+      k = (*dstShape)[0] * (*dstShape)[3];
+    } else if (dstSpace == MemorySpace::L0A) {
+      mn = (*dstShape)[0];
+      k = (*dstShape)[1];
+    } else {
+      mn = (*dstShape)[1];
+      k = (*dstShape)[0];
+    }
+    if (k % 16 != 0 || mn % 16 != 0)
+      return fail("L1->L0A/B K and M/N must be multiples of 16");
   }
 
   if (srcSpace == MemorySpace::L1 && dstSpace == MemorySpace::BT) {
@@ -792,6 +904,13 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
         if (!isStaticPositiveShape(*dstShape, 4, 4))
           return fail("dma_mode=Nz2NZ requires positive static destination "
                       "dimensions");
+        if (dstSpace == MemorySpace::UB) {
+          __int128 blockStride =
+              static_cast<__int128>((*dstShape)[1]) * (*dstShape)[2] * 16;
+          if (blockStride > 65535)
+            return fail("NZ2NZ UB destination block stride exceeds 65535 "
+                        "elements");
+        }
       }
     } else {
       if (!dstShape || dstShape->size() != 2)
@@ -900,6 +1019,12 @@ LogicalResult CopyOp::verify() {
   auto isTypedEndpoint = [](Value value) {
     return isa<BufType, mlir::triton::tv::TensorViewType>(value.getType());
   };
+  bool srcIsView = isa<mlir::triton::tv::TensorViewType>(getSrc().getType());
+  bool dstIsView = isa<mlir::triton::tv::TensorViewType>(getDst().getType());
+  if ((srcIsView && !isTypedEndpoint(getDst())) ||
+      (dstIsView && !isTypedEndpoint(getSrc())))
+    return emitOpError("tile.copy cannot mix a tensor_view endpoint with a "
+                       "legacy pointer/pointer-tensor endpoint");
   if (isTypedEndpoint(getSrc()) && isTypedEndpoint(getDst())) {
     if (srcDma && dstDma) {
       auto srcSpace = getEndpointSpace(getSrc());
