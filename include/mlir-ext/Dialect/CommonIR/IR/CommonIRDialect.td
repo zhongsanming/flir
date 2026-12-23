@@ -38,6 +38,7 @@ def CommonIR_Dialect : Dialect {
   let dependentDialects = [
     "mlir::LLVM::LLVMDialect",
     "triton::TritonDialect",
+    "triton::tv::TensorViewDialect",
   ];
 
   let usePropertiesForAttributes = 1;
