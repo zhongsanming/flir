@@ -23,6 +23,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include <cstdint>
+#include <limits>
 
 using namespace mlir;
 using namespace mlir::triton::tile;
@@ -360,16 +361,7 @@ static Type getEndpointElementType(Type type) {
   return Type();
 }
 
-static std::optional<ArrayRef<int64_t>> getEndpointShape(Type type) {
-  if (auto buf = dyn_cast<BufType>(type))
-    return buf.getShape();
-  if (auto view = dyn_cast<mlir::triton::tv::TensorViewType>(type))
-    return view.getShape();
-  if (auto shaped = dyn_cast<ShapedType>(type))
-    if (shaped.hasRank())
-      return shaped.getShape();
-  return std::nullopt;
-}
+static std::optional<SmallVector<int64_t>> getEndpointShape(Value value);
 
 static std::optional<unsigned> getFoldWidth(Type type) {
   if (auto intTy = dyn_cast<IntegerType>(type))
@@ -418,6 +410,42 @@ static std::optional<int64_t> foldConstantInt(Value value) {
   if (!bits)
     return std::nullopt;
   return bits->sextOrTrunc(64).getSExtValue();
+}
+
+static std::optional<SmallVector<int64_t>> getEndpointShape(Value value) {
+  Type type = value.getType();
+  if (auto buf = dyn_cast<BufType>(type))
+    return SmallVector<int64_t>(buf.getShape().begin(), buf.getShape().end());
+  if (auto view = dyn_cast<mlir::triton::tv::TensorViewType>(type)) {
+    SmallVector<int64_t> shape(view.getShape().begin(),
+                               view.getShape().end());
+    if (auto makeView =
+            value.getDefiningOp<mlir::triton::tv::MakeTensorViewOp>()) {
+      auto sizes = makeView.getSizes();
+      if (sizes.size() == shape.size()) {
+        for (unsigned d = 0; d < shape.size(); ++d) {
+          if (!ShapedType::isDynamic(shape[d]))
+            continue;
+          if (auto constant = foldConstantInt(sizes[d]))
+            shape[d] = *constant;
+        }
+      }
+    }
+    return shape;
+  }
+  if (auto shaped = dyn_cast<ShapedType>(type))
+    if (shaped.hasRank())
+      return SmallVector<int64_t>(shaped.getShape().begin(),
+                                  shaped.getShape().end());
+  return std::nullopt;
+}
+
+static std::optional<int64_t> checkedMulInt64(int64_t a, int64_t b) {
+  __int128 product = static_cast<__int128>(a) * b;
+  if (product < 0 ||
+      product > std::numeric_limits<int64_t>::max())
+    return std::nullopt;
+  return static_cast<int64_t>(product);
 }
 
 static std::optional<int64_t> getStaticTensorViewStride(Value endpoint,
@@ -505,9 +533,11 @@ getLogicalL0CShape(std::optional<ArrayRef<int64_t>> srcShape) {
     return SmallVector<int64_t>(srcShape->begin(), srcShape->end());
   if (srcShape->size() == 4 && (*srcShape)[2] == 16 &&
       (*srcShape)[3] == 16) {
-    int64_t m = (*srcShape)[1] * 16;
-    int64_t n = (*srcShape)[0] * 16;
-    return SmallVector<int64_t>{m, n};
+    auto m = checkedMulInt64((*srcShape)[1], 16);
+    auto n = checkedMulInt64((*srcShape)[0], 16);
+    if (!m || !n)
+      return std::nullopt;
+    return SmallVector<int64_t>{*m, *n};
   }
   return std::nullopt;
 }
@@ -536,7 +566,7 @@ static bool preQuantMatchesDtypes(PreQuantMode mode, Type src, Type dst) {
     return (src.isF32() && dst.isF32()) ||
            (src.isSignlessInteger(32) &&
             (dst.isSignlessInteger(32) || dst.isSignlessInteger(16) ||
-             dst.isF16() || dst.isUnsignedInteger(8))) ||
+             dst.isF16())) ||
            (src.isF32() && (dst.isSignlessInteger(8) ||
                             dst.isUnsignedInteger(8)));
   case PreQuantMode::F322F16:
@@ -661,8 +691,8 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
 
   Type srcElem = getEndpointElementType(op.getSrc().getType());
   Type dstElem = getEndpointElementType(op.getDst().getType());
-  auto srcShape = getEndpointShape(op.getSrc().getType());
-  auto dstShape = getEndpointShape(op.getDst().getType());
+  auto srcShape = getEndpointShape(op.getSrc());
+  auto dstShape = getEndpointShape(op.getDst());
   const bool btConversion = srcSpace == MemorySpace::L1 &&
                             dstSpace == MemorySpace::BT;
   if (quantScale && !quantScale.getType().isF32())
@@ -785,8 +815,12 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
                   "rank-4 views");
     int64_t mn = 0, k = 0;
     if (dstShape->size() == 4) {
-      mn = (*dstShape)[1] * (*dstShape)[2];
-      k = (*dstShape)[0] * (*dstShape)[3];
+      auto mnOr = checkedMulInt64((*dstShape)[1], (*dstShape)[2]);
+      auto kOr = checkedMulInt64((*dstShape)[0], (*dstShape)[3]);
+      if (!mnOr || !kOr)
+        return fail("L1->L0A/B K and M/N extents overflow int64_t");
+      mn = *mnOr;
+      k = *kOr;
     } else if (dstSpace == MemorySpace::L0A) {
       mn = (*dstShape)[0];
       k = (*dstShape)[1];
