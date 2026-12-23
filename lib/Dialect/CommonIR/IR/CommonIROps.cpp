@@ -408,6 +408,17 @@ static bool isNd2NzElementType(Type type) {
   return false;
 }
 
+static std::optional<int64_t> getNd2NzC0(Type elementType) {
+  if (elementType.isF32())
+    return 8;
+  if (elementType.isF16() || elementType.isBF16())
+    return 16;
+  if (auto floatTy = dyn_cast<FloatType>(elementType);
+      floatTy && floatTy.getWidth() == 8)
+    return 32;
+  return std::nullopt;
+}
+
 static bool isBtConversionPair(Type src, Type dst) {
   return ((src.isF16() || src.isBF16()) && dst.isF32()) ||
          (src.isF32() && dst.isF32()) ||
@@ -431,6 +442,16 @@ getLogicalL0CShape(std::optional<ArrayRef<int64_t>> srcShape) {
     return SmallVector<int64_t>{m, n};
   }
   return std::nullopt;
+}
+
+static bool isValidL0CShape(ArrayRef<int64_t> shape) {
+  if (!hasStaticShape(shape) || shape.empty())
+    return false;
+  if (llvm::any_of(shape, [](int64_t dim) { return dim <= 0; }))
+    return false;
+  if (shape.size() == 2)
+    return true;
+  return shape.size() == 4 && shape[2] == 16 && shape[3] == 16;
 }
 
 static bool isQFPreQuant(PreQuantMode mode) {
@@ -598,7 +619,8 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
   if ((srcSpace == MemorySpace::GM && dstSpace == MemorySpace::UB) ||
       (srcSpace == MemorySpace::UB && dstSpace == MemorySpace::GM) ||
       (srcSpace == MemorySpace::UB && dstSpace == MemorySpace::L1) ||
-      (srcSpace == MemorySpace::L1 && dstSpace == MemorySpace::UB)) {
+      (srcSpace == MemorySpace::L1 && dstSpace == MemorySpace::UB) ||
+      (srcSpace == MemorySpace::UB && dstSpace == MemorySpace::UB)) {
     if (failed(requireMatchingShape(
             (spaceName(srcSpace) + " -> " + spaceName(dstSpace)).c_str())))
       return failure();
@@ -639,12 +661,14 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
       if (dstShape->size() == 2) {
         dstOk = sameShape(*srcShape, *dstShape);
       } else if (dstShape->size() == 4) {
-        dstOk = isStaticPositiveShape(*dstShape, 4, 4) &&
-                ((*dstShape)[2] == 16 || (*dstShape)[2] == ShapedType::kDynamic);
+        auto c0 = getNd2NzC0(srcElem);
+        dstOk = c0 && isStaticPositiveShape(*dstShape, 4, 4) &&
+                (*dstShape)[2] == 16 && (*dstShape)[3] == *c0;
       }
       if (!dstOk)
         return fail("GM->L1 nd2nz requires a matching rank-2 logical "
-                    "destination or a rank-4 fractal destination");
+                    "destination or a rank-4 fractal destination with inner "
+                    "shape 16xC0 for the element type");
     }
   }
 
@@ -676,8 +700,9 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
   if (fixpipeRoute) {
     if (!srcElem || !(srcElem.isF32() || srcElem.isSignlessInteger(32)))
       return fail("L0C fixpipe source must be f32 or i32");
-    if (quantScale && !fixpipeAttr)
-      return fail("quant_scale requires fixpipe pre_quant metadata");
+    if (!srcShape || !isValidL0CShape(*srcShape))
+      return fail("L0C fixpipe source must have a static positive rank-2 shape "
+                  "or a rank-4 fractal shape ending in 16x16");
     if (!dstElem)
       return fail("L0C fixpipe destination element type is unavailable");
 
@@ -872,14 +897,33 @@ LogicalResult CopyOp::verify() {
                        "GM !tile.buf; GM buffers cannot be tile.alloc'd");
   bool srcDma = isBufferOrViewEndpoint(getSrc());
   bool dstDma = isBufferOrViewEndpoint(getDst());
-  if (srcDma && dstDma) {
-    auto srcSpace = getEndpointSpace(getSrc());
-    auto dstSpace = getEndpointSpace(getDst());
-    if (!srcSpace || !dstSpace)
-      return emitOpError("DMA copy requires a local !tile.buf endpoint or a "
-                         "base !tv.tensor_view GM endpoint");
-    if (auto res = verifyDmaCopy(*this, *srcSpace, *dstSpace); failed(res))
-      return failure();
+  auto isTypedEndpoint = [](Value value) {
+    return isa<BufType, mlir::triton::tv::TensorViewType>(value.getType());
+  };
+  if (isTypedEndpoint(getSrc()) && isTypedEndpoint(getDst())) {
+    if (srcDma && dstDma) {
+      auto srcSpace = getEndpointSpace(getSrc());
+      auto dstSpace = getEndpointSpace(getDst());
+      if (!srcSpace || !dstSpace)
+        return emitOpError("DMA copy requires a local !tile.buf endpoint or a "
+                           "base !tv.tensor_view GM endpoint");
+      if (auto res = verifyDmaCopy(*this, *srcSpace, *dstSpace); failed(res))
+        return failure();
+      return success();
+    }
+    auto srcBuf = dyn_cast<BufType>(getSrc().getType());
+    auto dstBuf = dyn_cast<BufType>(getDst().getType());
+    bool legacyGenericCrossSpace =
+        srcBuf && dstBuf && !isOnChipSpace(srcBuf.getMemorySpace()) &&
+        !isOnChipSpace(dstBuf.getMemorySpace()) &&
+        srcBuf.getMemorySpace() != dstBuf.getMemorySpace() &&
+        getPredication().empty() && !getCachePolicyAttr() &&
+        !getMxScaleAttr() && !getBiasLenAttr() && !getAtomicAttr() &&
+        !getFixpipeAttr() && !getQuantScale();
+    if (!legacyGenericCrossSpace)
+      return emitOpError("unsupported mixed, same-space, or non-on-chip buffer "
+                         "copy endpoints; DMA copy requires on-chip !tile.buf "
+                         "endpoints or a base !tv.tensor_view GM endpoint");
     return success();
   }
 
@@ -949,6 +993,11 @@ ParseResult CopyOp::parse(OpAsmParser &parser, OperationState &result) {
     if (parser.parseLParen() || parser.parseOperand(quantScale) ||
         parser.parseColonType(quantScaleTy) || parser.parseRParen())
       return failure();
+    if (!quantScaleTy.isF32()) {
+      parser.emitError(parser.getCurrentLocation(),
+                       "quant_scale operand must have f32 type");
+      return failure();
+    }
   }
 
   SMLoc attrLoc = parser.getCurrentLocation();
