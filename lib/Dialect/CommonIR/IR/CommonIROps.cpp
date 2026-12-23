@@ -344,7 +344,9 @@ static std::optional<MemorySpace> getEndpointSpace(Value value) {
 }
 
 static bool isBufferOrViewEndpoint(Value value) {
-  return isa<BufType>(value.getType()) || isBaseGMView(value.getType());
+  if (auto buf = dyn_cast<BufType>(value.getType()))
+    return isOnChipSpace(buf.getMemorySpace());
+  return isa<mlir::triton::tv::TensorViewType>(value.getType());
 }
 
 static Type getEndpointElementType(Type type) {
@@ -369,14 +371,126 @@ static std::optional<ArrayRef<int64_t>> getEndpointShape(Type type) {
 }
 
 static bool sameShape(ArrayRef<int64_t> a, ArrayRef<int64_t> b) {
-  return a.size() == b.size() && a == b;
+  if (a.size() != b.size())
+    return false;
+  for (auto [lhs, rhs] : llvm::zip(a, b)) {
+    if (ShapedType::isDynamic(lhs) || ShapedType::isDynamic(rhs))
+      continue;
+    if (lhs != rhs)
+      return false;
+  }
+  return true;
+}
+
+static bool hasStaticShape(ArrayRef<int64_t> shape) {
+  return llvm::none_of(shape, [](int64_t dim) {
+    return ShapedType::isDynamic(dim);
+  });
+}
+
+static bool isStaticPositiveShape(ArrayRef<int64_t> shape,
+                                  unsigned minRank, unsigned maxRank) {
+  if (shape.size() < minRank || shape.size() > maxRank ||
+      !hasStaticShape(shape))
+    return false;
+  return llvm::all_of(shape, [](int64_t dim) { return dim > 0; });
+}
+
+static bool isF16OrBF16OrF32(Type type) {
+  return type.isF16() || type.isBF16() || type.isF32();
+}
+
+static bool isNd2NzElementType(Type type) {
+  if (isF16OrBF16OrF32(type))
+    return true;
+  if (auto floatTy = dyn_cast<FloatType>(type))
+    return floatTy.getWidth() == 8;
+  return false;
+}
+
+static bool isBtConversionPair(Type src, Type dst) {
+  return ((src.isF16() || src.isBF16()) && dst.isF32()) ||
+         (src.isF32() && dst.isF32()) ||
+         (src.isSignlessInteger(32) && dst.isSignlessInteger(32));
+}
+
+static bool isMxScaleElementType(Type type) {
+  return type.isSignlessInteger(8) || type.isUnsignedInteger(8);
+}
+
+static std::optional<SmallVector<int64_t>>
+getLogicalL0CShape(std::optional<ArrayRef<int64_t>> srcShape) {
+  if (!srcShape || !hasStaticShape(*srcShape))
+    return std::nullopt;
+  if (srcShape->size() == 2)
+    return SmallVector<int64_t>(srcShape->begin(), srcShape->end());
+  if (srcShape->size() == 4 && (*srcShape)[2] == 16 &&
+      (*srcShape)[3] == 16) {
+    int64_t m = (*srcShape)[1] * 16;
+    int64_t n = (*srcShape)[0] * 16;
+    return SmallVector<int64_t>{m, n};
+  }
+  return std::nullopt;
+}
+
+static bool isQFPreQuant(PreQuantMode mode) {
+  return mode == PreQuantMode::QF322F16Pre ||
+         mode == PreQuantMode::QF322BF16Pre ||
+         mode == PreQuantMode::QF322F32Pre;
+}
+
+static bool preQuantMatchesDtypes(PreQuantMode mode, Type src, Type dst) {
+  if (!src || !dst)
+    return false;
+  switch (mode) {
+  case PreQuantMode::NoQuant:
+    return (src.isF32() && dst.isF32()) ||
+           (src.isSignlessInteger(32) &&
+            (dst.isSignlessInteger(32) || dst.isSignlessInteger(16) ||
+             dst.isF16() || dst.isUnsignedInteger(8))) ||
+           (src.isF32() && (dst.isSignlessInteger(8) ||
+                            dst.isUnsignedInteger(8)));
+  case PreQuantMode::F322F16:
+  case PreQuantMode::QF322F16Pre:
+    return src.isF32() && dst.isF16();
+  case PreQuantMode::F322BF16:
+  case PreQuantMode::QF322BF16Pre:
+    return src.isF32() && dst.isBF16();
+  case PreQuantMode::S322I8:
+    return src.isSignlessInteger(32) && dst.isSignlessInteger(8);
+  case PreQuantMode::QF322F32Pre:
+    return src.isF32() && dst.isF32();
+  }
+  return false;
+}
+
+static std::optional<PreQuantMode>
+derivePreQuantFromDtypes(Type src, Type dst, bool hasQuantScale) {
+  if (!src || !dst)
+    return std::nullopt;
+  if (hasQuantScale) {
+    if (src.isF32() && dst.isF16())
+      return PreQuantMode::QF322F16Pre;
+    if (src.isF32() && dst.isBF16())
+      return PreQuantMode::QF322BF16Pre;
+    if (src.isF32() && dst.isF32())
+      return PreQuantMode::QF322F32Pre;
+    return std::nullopt;
+  }
+  if (src.isF32() && dst.isF16())
+    return PreQuantMode::F322F16;
+  if (src.isF32() && dst.isBF16())
+    return PreQuantMode::F322BF16;
+  if (src.isSignlessInteger(32) && dst.isSignlessInteger(8))
+    return PreQuantMode::S322I8;
+  if (preQuantMatchesDtypes(PreQuantMode::NoQuant, src, dst))
+    return PreQuantMode::NoQuant;
+  return std::nullopt;
 }
 
 static std::string spaceName(MemorySpace space) {
   return stringifyMemorySpace(space).str();
 }
-
-static bool isGMRouteSrc(MemorySpace s) { return s == MemorySpace::GM; }
 
 static bool supportedDmaRoute(MemorySpace src, MemorySpace dst) {
   if (src == MemorySpace::GM)
@@ -404,17 +518,15 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
   if (!supportedDmaRoute(srcSpace, dstSpace))
     return fail("unsupported DMA copy route ")
            << spaceName(srcSpace) << " -> " << spaceName(dstSpace)
-           << "; supported routes are GM<->UB, GM<->L1, UB<->L1, "
-              "UB->GM, L1->L0A/B, L1->BT, L0C->GM/UB/L1";
+           << "; supported routes are GM->UB, GM->L1, UB->GM, UB->L1, "
+              "L1->UB, L1->L0A/B, L1->BT, L0C->GM/UB/L1, and UB->UB";
 
   auto cachePolicyAttr = op.getCachePolicyAttr();
-  auto mxScale = op.getMxScaleAttr();
+  auto mxScaleAttr = op.getMxScaleAttr();
   auto biasLenAttr = op.getBiasLenAttr();
   auto atomicAttr = op.getAtomicAttr();
   auto fixpipeAttr = op.getFixpipeAttr();
   Value quantScale = op.getQuantScale();
-
-  auto has = [](auto attr) { return static_cast<bool>(attr); };
 
   if (!op.getPredication().empty())
     return fail("predication is only supported on the legacy pointer-tensor "
@@ -426,13 +538,9 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
 
   if (cachePolicyAttr && !gmLoad)
     return fail("cache_policy applies only to GM->UB and GM->L1 nd2nz routes");
-  if (mxScale && !gmToL1)
+  if (mxScaleAttr && !gmToL1)
     return fail("mx_scale applies only to GM->L1");
-  if (mxScale && gmToL1) {
-    if (cachePolicyAttr)
-      return fail("mx_scale and cache_policy are mutually exclusive on GM->L1");
-  }
-  if (cachePolicyAttr && gmToL1 && mxScale)
+  if (mxScaleAttr && cachePolicyAttr)
     return fail("mx_scale and cache_policy are mutually exclusive on GM->L1");
   if (cachePolicyAttr && srcSpace == MemorySpace::GM &&
       dstSpace == MemorySpace::UB &&
@@ -462,32 +570,220 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
     return fail("fixpipe parameters and quant_scale apply only to "
                 "L0C->GM/UB/L1");
 
-  auto srcElem = getEndpointElementType(op.getSrc().getType());
-  auto dstElem = getEndpointElementType(op.getDst().getType());
-  bool btConversion = srcSpace == MemorySpace::L1 &&
-                      dstSpace == MemorySpace::BT;
-  if (!fixpipeRoute && !btConversion && srcElem != dstElem)
+  Type srcElem = getEndpointElementType(op.getSrc().getType());
+  Type dstElem = getEndpointElementType(op.getDst().getType());
+  auto srcShape = getEndpointShape(op.getSrc().getType());
+  auto dstShape = getEndpointShape(op.getDst().getType());
+  const bool btConversion = srcSpace == MemorySpace::L1 &&
+                            dstSpace == MemorySpace::BT;
+  if (quantScale && !quantScale.getType().isF32())
+    return fail("quant_scale must have f32 type");
+  const bool mxScaleRoute = gmToL1 && static_cast<bool>(mxScaleAttr);
+  if (btConversion) {
+    if (!srcElem || !dstElem || !isBtConversionPair(srcElem, dstElem))
+      return fail("L1->BT requires f16/bf16/f32->f32 or i32->i32 element "
+                  "types");
+  } else if (!fixpipeRoute && !mxScaleRoute && srcElem != dstElem) {
     return fail("source and destination element types must match for this route");
-  if (fixpipeRoute) {
-    if (!srcElem || !srcElem.isF32() && !srcElem.isInteger(32))
-      return fail("L0C fixpipe source must be f32 or i32");
+  }
+
+  auto requireMatchingShape = [&](StringRef route) -> LogicalResult {
+    if (!srcShape || !dstShape)
+      return fail("DMA copy endpoints must have ranked shapes for ") << route;
+    if (!sameShape(*srcShape, *dstShape))
+      return fail("source and destination shapes must match for ") << route;
+    return success();
+  };
+
+  if ((srcSpace == MemorySpace::GM && dstSpace == MemorySpace::UB) ||
+      (srcSpace == MemorySpace::UB && dstSpace == MemorySpace::GM) ||
+      (srcSpace == MemorySpace::UB && dstSpace == MemorySpace::L1) ||
+      (srcSpace == MemorySpace::L1 && dstSpace == MemorySpace::UB)) {
+    if (failed(requireMatchingShape(
+            (spaceName(srcSpace) + " -> " + spaceName(dstSpace)).c_str())))
+      return failure();
+  }
+
+  if ((srcSpace == MemorySpace::UB && dstSpace == MemorySpace::L1) ||
+      (srcSpace == MemorySpace::L1 && dstSpace == MemorySpace::UB)) {
+    if (!srcElem || !dstElem || !isF16OrBF16OrF32(srcElem))
+      return fail("UB<->L1 copies require f16, bf16, or f32 element types");
+  }
+
+  if (srcSpace == MemorySpace::GM && dstSpace == MemorySpace::L1) {
+    if (!srcShape || !dstShape)
+      return fail("GM->L1 requires ranked source and destination shapes");
+    if (mxScaleAttr) {
+      if (!srcElem || !dstElem || !isMxScaleElementType(srcElem) ||
+          !isMxScaleElementType(dstElem) || srcElem != dstElem)
+        return fail("mx_scale requires int8 or uint8 source and destination "
+                    "element types");
+      if (srcShape->size() != 2)
+        return fail("mx_scale requires a rank-2 GM source view");
+      if (srcShape->back() != ShapedType::kDynamic &&
+          (srcShape->back() <= 0 || srcShape->back() % 2 != 0))
+        return fail("mx_scale requires a static positive even last source "
+                    "dimension");
+      if (dstShape->size() != 4 ||
+          !isStaticPositiveShape(*dstShape, 4, 4))
+        return fail("mx_scale requires a static positive rank-4 fractal L1 "
+                    "destination");
+      if ((*dstShape)[2] != 16 || (*dstShape)[3] != 2)
+        return fail("mx_scale destination fractal shape must end in 16x2");
+    } else {
+      if (!srcElem || !isNd2NzElementType(srcElem))
+        return fail("GM->L1 nd2nz requires f16, bf16, f32, or fp8 element types");
+      if (srcShape->size() != 2)
+        return fail("GM->L1 nd2nz requires a rank-2 GM source view");
+      bool dstOk = false;
+      if (dstShape->size() == 2) {
+        dstOk = sameShape(*srcShape, *dstShape);
+      } else if (dstShape->size() == 4) {
+        dstOk = isStaticPositiveShape(*dstShape, 4, 4) &&
+                ((*dstShape)[2] == 16 || (*dstShape)[2] == ShapedType::kDynamic);
+      }
+      if (!dstOk)
+        return fail("GM->L1 nd2nz requires a matching rank-2 logical "
+                    "destination or a rank-4 fractal destination");
+    }
+  }
+
+  if (srcSpace == MemorySpace::L1 &&
+      (dstSpace == MemorySpace::L0A || dstSpace == MemorySpace::L0B)) {
+    if (!srcElem || !isF16OrBF16OrF32(srcElem))
+      return fail("L1->L0A/B copies require f16, bf16, or f32 element types");
+    auto isL12L0Shape = [](ArrayRef<int64_t> shape) {
+      return (shape.size() == 2 || shape.size() == 4) &&
+             isStaticPositiveShape(shape, 2, 4);
+    };
+    if (!srcShape || !dstShape || !isL12L0Shape(*srcShape) ||
+        !isL12L0Shape(*dstShape))
+      return fail("L1->L0A/B requires static positive rank-2 or rank-4 source "
+                  "and destination shapes");
+  }
+
+  if (srcSpace == MemorySpace::L1 && dstSpace == MemorySpace::BT) {
+    if (!srcElem || !dstElem || !isBtConversionPair(srcElem, dstElem))
+      return fail("L1->BT requires f16/bf16/f32->f32 or i32->i32 element "
+                  "types");
+    if (!srcShape || srcShape->empty() ||
+        srcShape->back() == ShapedType::kDynamic || srcShape->back() <= 0)
+      return fail("L1->BT requires a static positive source last dimension");
+    if (!dstShape || dstShape->size() != 1)
+      return fail("L1->BT requires a rank-1 BT destination");
   }
 
   if (fixpipeRoute) {
+    if (!srcElem || !(srcElem.isF32() || srcElem.isSignlessInteger(32)))
+      return fail("L0C fixpipe source must be f32 or i32");
+    if (quantScale && !fixpipeAttr)
+      return fail("quant_scale requires fixpipe pre_quant metadata");
+    if (!dstElem)
+      return fail("L0C fixpipe destination element type is unavailable");
+
+    DmaMode mode;
     if (auto fp = fixpipeAttr) {
-      if (fp.getDmaMode() && dstSpace != MemorySpace::UB && dstSpace != MemorySpace::GM && dstSpace != MemorySpace::L1)
-        return fail("invalid dma_mode destination space");
-      // Rank consistency for explicit dma_mode. Destination shape is known for
-      // buffers/views; logical L0C shape may require an explicit override.
-      auto dstShape = getEndpointShape(op.getDst().getType());
-      if (fp.getDmaMode() && dstShape) {
-        auto mode = fp.getDmaMode().getValue();
-        if (mode == DmaMode::NZ2NZ && dstShape->size() != 4)
-          return fail("dma_mode=Nz2NZ requires a rank-4 fractal destination");
-        if ((mode == DmaMode::NZ2ND || mode == DmaMode::NZ2DN) &&
-            dstShape->size() != 2)
-          return fail("dma_mode=Nz2ND/Nz2DN requires a rank-2 destination");
+      if (fp.getDmaMode()) {
+        mode = fp.getDmaMode().getValue();
+      } else {
+        if (!dstShape)
+          return fail("cannot derive fixpipe dma_mode without a destination "
+                      "shape; provide an explicit dma_mode");
+        if (dstShape->size() == 4) {
+          mode = DmaMode::NZ2NZ;
+        } else if (dstShape->size() == 2) {
+          if (!hasStaticShape(*dstShape))
+            return fail("cannot derive fixpipe dma_mode from a dynamic "
+                        "destination shape; provide an explicit dma_mode");
+          auto logical = getLogicalL0CShape(srcShape);
+          if (!logical)
+            return fail("cannot derive fixpipe dma_mode because the L0C source "
+                        "logical shape is unavailable; provide an explicit "
+                        "dma_mode");
+          if (sameShape(*dstShape,
+                        SmallVector<int64_t>{(*logical)[0], (*logical)[1]})) {
+            if ((*logical)[0] == (*logical)[1])
+              return fail("square rank-2 fixpipe destination is ambiguous "
+                          "between NZ2ND and NZ2DN; provide an explicit "
+                          "dma_mode");
+            mode = DmaMode::NZ2ND;
+          } else if ((*logical)[0] != (*logical)[1] &&
+                     sameShape(*dstShape,
+                               SmallVector<int64_t>{(*logical)[1],
+                                                    (*logical)[0]})) {
+            mode = DmaMode::NZ2DN;
+          } else {
+            return fail("cannot derive fixpipe dma_mode: destination shape "
+                        "matches neither the source logical [M,N] nor "
+                        "non-square [N,M]; provide an explicit dma_mode");
+          }
+        } else {
+          return fail("cannot derive fixpipe dma_mode for destination rank ")
+                 << dstShape->size();
+        }
       }
+    } else {
+      if (!dstShape)
+        return fail("cannot derive fixpipe dma_mode without a destination "
+                    "shape; provide an explicit dma_mode");
+      if (dstShape->size() == 4) {
+        mode = DmaMode::NZ2NZ;
+      } else if (dstShape->size() == 2) {
+        if (!hasStaticShape(*dstShape))
+          return fail("cannot derive fixpipe dma_mode from a dynamic "
+                      "destination shape; provide an explicit dma_mode");
+        auto logical = getLogicalL0CShape(srcShape);
+        if (!logical)
+          return fail("cannot derive fixpipe dma_mode because the L0C source "
+                      "logical shape is unavailable; provide an explicit "
+                      "dma_mode");
+        if (sameShape(*dstShape,
+                      SmallVector<int64_t>{(*logical)[0], (*logical)[1]})) {
+          if ((*logical)[0] == (*logical)[1])
+            return fail("square rank-2 fixpipe destination is ambiguous "
+                        "between NZ2ND and NZ2DN; provide an explicit "
+                        "dma_mode");
+          mode = DmaMode::NZ2ND;
+        } else if ((*logical)[0] != (*logical)[1] &&
+                   sameShape(*dstShape,
+                             SmallVector<int64_t>{(*logical)[1],
+                                                  (*logical)[0]})) {
+          mode = DmaMode::NZ2DN;
+        } else {
+          return fail("cannot derive fixpipe dma_mode: destination shape "
+                      "matches neither the source logical [M,N] nor "
+                      "non-square [N,M]; provide an explicit dma_mode");
+        }
+      } else {
+        return fail("cannot derive fixpipe dma_mode for destination rank ")
+               << dstShape->size();
+      }
+    }
+
+    if (mode == DmaMode::NZ2NZ) {
+      if (!dstShape || dstShape->size() != 4)
+        return fail("dma_mode=Nz2NZ requires a rank-4 fractal destination");
+      if (hasStaticShape(*dstShape)) {
+        if (!isStaticPositiveShape(*dstShape, 4, 4))
+          return fail("dma_mode=Nz2NZ requires positive static destination "
+                      "dimensions");
+      }
+    } else {
+      if (!dstShape || dstShape->size() != 2)
+        return fail("dma_mode=Nz2ND/Nz2DN requires a rank-2 destination");
+      auto logical = getLogicalL0CShape(srcShape);
+      if (logical && hasStaticShape(*dstShape)) {
+        SmallVector<int64_t> expected =
+            mode == DmaMode::NZ2ND
+                ? *logical
+                : SmallVector<int64_t>{(*logical)[1], (*logical)[0]};
+        if (!sameShape(*dstShape, expected))
+          return fail("fixpipe dma_mode destination shape does not match its "
+                      "rank-2 layout");
+      }
+    }
+
+    if (auto fp = fixpipeAttr) {
       bool isL0CToL1 = dstSpace == MemorySpace::L1;
       bool isL0CToUB = dstSpace == MemorySpace::UB;
       if ((fp.getSplitChannels() || fp.getPadC0()) && !isL0CToL1)
@@ -498,22 +794,28 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
           fp.getUbSplit().getValue() != UBSplitMode::Single)
         return fail("ub_sub_block cannot be combined with a split ub_split");
     }
-    if (quantScale) {
-      if (!srcElem || !srcElem.isF32())
-        return fail("quant_scale is supported only for f32 L0C sources");
-      if (auto fp = fixpipeAttr) {
-        if (!fp.getPreQuant())
-          return fail("quant_scale requires a derived pre_quant mode");
-        auto pq = fp.getPreQuant().getValue();
-        if (pq != PreQuantMode::QF322F16Pre &&
-            pq != PreQuantMode::QF322BF16Pre &&
-            pq != PreQuantMode::QF322F32Pre)
-          return fail("quant_scale in v1 requires a QF* pre_quant mode");
-      } else {
-        return fail("quant_scale requires fixpipe pre_quant metadata");
+
+    const bool hasQuantScale = static_cast<bool>(quantScale);
+    if (auto fp = fixpipeAttr; fp && fp.getPreQuant()) {
+      auto pq = fp.getPreQuant().getValue();
+      if (!preQuantMatchesDtypes(pq, srcElem, dstElem))
+        return fail("fixpipe pre_quant mode is incompatible with source and "
+                    "destination element types");
+      if (hasQuantScale && !isQFPreQuant(pq))
+        return fail("quant_scale in v1 requires a QF* pre_quant mode");
+      if (!hasQuantScale && isQFPreQuant(pq))
+        return fail("QF* pre_quant modes require a quant_scale operand");
+    } else {
+      auto derived = derivePreQuantFromDtypes(srcElem, dstElem, hasQuantScale);
+      if (!derived) {
+        if (hasQuantScale)
+          return fail("quant_scale is not supported for this "
+                      "source/destination dtype pair");
+        return fail("unsupported fixpipe source/destination dtype pair");
       }
     }
   }
+
   return success();
 }
 
@@ -521,8 +823,45 @@ LogicalResult CopyOp::verify() {
   if (failed(rejectPredicateBufferAccess(*this, getSrc(), "source")) ||
       failed(rejectPredicateBufferAccess(*this, getDst(), "destination")))
     return failure();
+
+  if (auto view = dyn_cast<mlir::triton::tv::TensorViewType>(
+          getSrc().getType());
+      view && view.getEncoding())
+    return emitOpError("DMA copy source tensor_view must be a base unencoded "
+                       "view; encoded views are only supported by "
+                       "tile.load/tile.store");
+  if (auto view = dyn_cast<mlir::triton::tv::TensorViewType>(
+          getDst().getType());
+      view && view.getEncoding())
+    return emitOpError("DMA copy destination tensor_view must be a base "
+                       "unencoded view; encoded views are only supported by "
+                       "tile.load/tile.store");
+
   if (getPredication().size() > 2)
     return emitOpError("expected at most a mask and a fill value");
+  {
+    auto extra = getExtra();
+    unsigned predCount = 0;
+    bool sawScalar = false;
+    for (unsigned i = 0; i < extra.size(); ++i) {
+      Type ty = extra[i].getType();
+      if (ty.isF32()) {
+        if (i + 1 != extra.size())
+          return emitOpError("quant_scale must be the last operand");
+        sawScalar = true;
+      } else if (isa<RankedTensorType>(ty)) {
+        if (sawScalar)
+          return emitOpError("quant_scale must be the last operand");
+        ++predCount;
+      } else {
+        return emitOpError("tile.copy optional operands must be ranked tensor "
+                           "predication operands or a trailing f32 "
+                           "quant_scale");
+      }
+    }
+    if (predCount > 2)
+      return emitOpError("expected at most a mask and a fill value");
+  }
 
   auto isGMBuffer = [](Value v) {
     auto buf = dyn_cast<BufType>(v.getType());
@@ -612,7 +951,9 @@ ParseResult CopyOp::parse(OpAsmParser &parser, OperationState &result) {
       return failure();
   }
 
-  if (parser.parseOptionalAttrDict(result.attributes) || parser.parseColon())
+  SMLoc attrLoc = parser.getCurrentLocation();
+  NamedAttrList attrs;
+  if (parser.parseOptionalAttrDict(attrs) || parser.parseColon())
     return failure();
   Type srcTy, dstTy;
   if (parser.parseType(srcTy) || parser.parseComma() || parser.parseType(dstTy))
@@ -626,10 +967,15 @@ ParseResult CopyOp::parse(OpAsmParser &parser, OperationState &result) {
   if (hasQuantScale &&
       parser.resolveOperand(quantScale, quantScaleTy, result.operands))
     return failure();
-  result.addAttribute("operandSegmentSizes",
-                      parser.getBuilder().getDenseI32ArrayAttr(
-                          {1, 1, static_cast<int32_t>(predOperands.size()),
-                           hasQuantScale ? 1 : 0}));
+
+  DictionaryAttr attrDict = parser.getBuilder().getDictionaryAttr(attrs);
+  auto &props = result.getOrAddProperties<CopyOp::Properties>();
+  if (failed(CopyOp::setPropertiesFromAttr(
+          props, attrDict, [&]() { return parser.emitError(attrLoc); })))
+    return failure();
+  for (StringRef name : CopyOp::getAttributeNames())
+    attrs.erase(name);
+  result.attributes.append(attrs);
   return success();
 }
 
@@ -641,7 +987,7 @@ void CopyOp::print(OpAsmPrinter &p) {
     p << " other " << other << " : " << other.getType();
   if (Value qs = getQuantScale())
     p << " quant_scale(" << qs << " : " << qs.getType() << ")";
-  p.printOptionalAttrDict((*this)->getAttrs(), {"operandSegmentSizes"});
+  p.printOptionalAttrDict((*this)->getAttrs());
   p << " : " << getSrc().getType() << ", " << getDst().getType();
 }
 

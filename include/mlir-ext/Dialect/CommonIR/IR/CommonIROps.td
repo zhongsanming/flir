@@ -246,7 +246,7 @@ def CommonIR_GmOffsetOp : CommonIR_Op<"gm_offset", [Pure, SameVariadicOperandSiz
 // tile.copy — Copy data between memory regions with layout conversion
 // ---------------------------------------------------------------------------
 def CommonIR_CopyOp : CommonIR_Op<"copy", [
-    MemoryEffects<[MemRead, MemWrite]>, AttrSizedOperandSegments]> {
+    MemoryEffects<[MemRead, MemWrite]>]> {
   let summary = "Copy data between memory regions with optional layout conversion";
   let description = [{
     Copies data from source to destination, optionally performing layout
@@ -271,8 +271,7 @@ def CommonIR_CopyOp : CommonIR_Op<"copy", [
   let arguments = (ins
     AnyType:$src,
     AnyType:$dst,
-    Variadic<TT_Tensor>:$predication,
-    Optional<F32>:$quant_scale,
+    Variadic<AnyType>:$extra,
     OptionalAttr<CommonIR_Engine>:$engine,
     OptionalAttr<CommonIR_Layout>:$src_layout,
     OptionalAttr<CommonIR_NZLayoutAttr>:$dst_nz_layout,
@@ -285,13 +284,15 @@ def CommonIR_CopyOp : CommonIR_Op<"copy", [
     OptionalAttr<CommonIR_FixpipeParamsAttr>:$fixpipe
   );
 
-  // Operand groups are [predication (legacy mask/fill), quant_scale (fixpipe)].
-  // Keep builders for the original unpredicated operation source compatible.
+  // Trailing operands are one unfragmented variadic group so pre-existing
+  // generic "tile.copy"(%src, %dst) IR needs no operand-segment attribute.
+  // Predication operands are ranked tensors; an optional trailing f32 is the
+  // fixpipe quant_scale. Keep builders source compatible.
   let builders = [
     OpBuilder<(ins "Value":$src, "Value":$dst,
       "EngineAttr":$engine, "LayoutAttr":$srcLayout, "NZLayoutAttr":$dstLayout,
       "UnitAttr":$transpose, "StringAttr":$comment), [{
-    build($_builder, $_state, src, dst, ValueRange{}, Value{},
+    build($_builder, $_state, src, dst, ValueRange{},
           engine, srcLayout, dstLayout, transpose, comment,
           L2CachePolicyAttr(), UnitAttr(), IntegerAttr(), AtomicKindAttr(),
           FixpipeParamsAttr());
@@ -299,14 +300,41 @@ def CommonIR_CopyOp : CommonIR_Op<"copy", [
     OpBuilder<(ins "Value":$src, "Value":$dst, "ValueRange":$predication,
       "EngineAttr":$engine, "LayoutAttr":$srcLayout, "NZLayoutAttr":$dstLayout,
       "UnitAttr":$transpose, "StringAttr":$comment), [{
-    build($_builder, $_state, src, dst, predication, Value{},
+    build($_builder, $_state, src, dst, predication,
           engine, srcLayout, dstLayout, transpose, comment,
           L2CachePolicyAttr(), UnitAttr(), IntegerAttr(), AtomicKindAttr(),
           FixpipeParamsAttr());
+  }]>,
+    OpBuilder<(ins "Value":$src, "Value":$dst, "ValueRange":$predication,
+      "Value":$quantScale,
+      "EngineAttr":$engine, "LayoutAttr":$srcLayout, "NZLayoutAttr":$dstLayout,
+      "UnitAttr":$transpose, "StringAttr":$comment,
+      "L2CachePolicyAttr":$cachePolicy, "UnitAttr":$mxScale,
+      "IntegerAttr":$biasLen, "AtomicKindAttr":$atomic,
+      "FixpipeParamsAttr":$fixpipe), [{
+    ::llvm::SmallVector<::mlir::Value> extra(predication.begin(),
+                                             predication.end());
+    if (quantScale)
+      extra.push_back(quantScale);
+    build($_builder, $_state, src, dst, extra, engine, srcLayout, dstLayout,
+          transpose, comment, cachePolicy, mxScale, biasLen, atomic, fixpipe);
   }]>
   ];
 
   let extraClassDeclaration = [{
+    ::mlir::OperandRange getPredication() {
+      auto extra = getExtra();
+      unsigned count = extra.size();
+      if (count && extra[count - 1].getType().isF32())
+        --count;
+      return extra.slice(0, count);
+    }
+    ::mlir::Value getQuantScale() {
+      auto extra = getExtra();
+      if (!extra.empty() && extra.back().getType().isF32())
+        return extra.back();
+      return {};
+    }
     ::mlir::Value getMask() {
       return getPredication().empty() ? ::mlir::Value() : getPredication().front();
     }

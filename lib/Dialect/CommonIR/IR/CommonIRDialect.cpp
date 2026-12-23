@@ -174,10 +174,17 @@ Attribute FixpipeParamsAttr::parse(AsmParser &parser, Type) {
   UBSplitModeAttr ubSplit;
   SubBlockAttr ubSubBlock;
   if (!succeeded(parser.parseOptionalGreater())) {
+    SmallVector<std::string, 8> seenKeys;
     while (true) {
       std::string key;
       if (parser.parseKeywordOrString(&key) || parser.parseEqual())
         return {};
+      if (llvm::is_contained(seenKeys, key)) {
+        parser.emitError(parser.getCurrentLocation(),
+                         "duplicate fixpipe parameter '" + key + "'");
+        return {};
+      }
+      seenKeys.push_back(key);
       ParseResult status = success();
       if (key == "dma_mode")
         status = parseEnumKeywordOrString<DmaModeAttr, DmaMode>(
