@@ -950,7 +950,10 @@ static LogicalResult verifyDmaCopy(CopyOp op, MemorySpace srcSpace,
       if (!dstShape || dstShape->size() != 2)
         return fail("dma_mode=Nz2ND/Nz2DN requires a rank-2 destination");
       auto logical = getLogicalL0CShape(srcShape);
-      if (logical && hasStaticShape(*dstShape)) {
+      if (!logical)
+        return fail("cannot validate fixpipe dma_mode because the L0C source "
+                    "logical shape is unavailable or overflows int64_t");
+      if (hasStaticShape(*dstShape)) {
         SmallVector<int64_t> expected =
             mode == DmaMode::NZ2ND
                 ? *logical
