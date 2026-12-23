@@ -111,6 +111,11 @@ TensorViewType::verify(function_ref<InFlightDiagnostic()> emitError,
   if (shape.size() != strides.size())
     return emitError() << "expected strides rank (" << strides.size()
                        << ") to match shape rank (" << shape.size() << ")";
+  for (int64_t dim : shape)
+    if (!ShapedType::isDynamic(dim) && dim <= 0)
+      return emitError() << "tensor_view shape dimensions must be positive, "
+                            "got "
+                         << dim;
   if (encoding && !isViewEncoding(encoding))
     return emitError() << "invalid tensor_view encoding: " << encoding;
   return success();
