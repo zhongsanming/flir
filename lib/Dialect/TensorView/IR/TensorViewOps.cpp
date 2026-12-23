@@ -120,6 +120,30 @@ LogicalResult MakeTensorViewOp::verify() {
       return emitOpError("tensor_view shape dimensions must be positive, got ")
              << *constant;
   }
+  for (unsigned d = 0; d < static_cast<unsigned>(rank); ++d) {
+    int64_t typeDim = resTy.getShape()[d];
+    if (!ShapedType::isDynamic(typeDim)) {
+      auto size = foldConstantInt(getSizes()[d]);
+      if (!size)
+        return emitOpError("static result shape dimension #")
+               << d << " requires a constant size operand";
+      if (*size != typeDim)
+        return emitOpError("result type shape dimension #")
+               << d << " (" << typeDim << ") does not match size operand ("
+               << *size << ")";
+    }
+    int64_t typeStride = resTy.getStrides()[d];
+    if (!ShapedType::isDynamic(typeStride)) {
+      auto stride = foldConstantInt(getStrides()[d]);
+      if (!stride)
+        return emitOpError("static result stride #")
+               << d << " requires a constant stride operand";
+      if (*stride != typeStride)
+        return emitOpError("result type stride #")
+               << d << " (" << typeStride << ") does not match stride operand ("
+               << *stride << ")";
+    }
+  }
   return success();
 }
 
@@ -137,6 +161,25 @@ TensorViewType MakeGatherScatterViewOp::getEncodedView() {
   return cast<TensorViewType>(getResult().getType());
 }
 
+static LogicalResult verifyDimMapPermutation(Operation *op,
+                                             ArrayRef<int64_t> dimMap,
+                                             int64_t rank,
+                                             StringRef opName) {
+  if (static_cast<int64_t>(dimMap.size()) != rank)
+    return op->emitOpError()
+           << opName << " dim_map must have exactly " << rank << " entries";
+  SmallVector<bool> seen(rank, false);
+  for (int64_t d : dimMap) {
+    if (d < 0 || d >= rank)
+      return op->emitOpError()
+             << "dim_map entry " << d << " out of range [0, " << rank << ")";
+    if (seen[d])
+      return op->emitOpError() << "dim_map has duplicate entry " << d;
+    seen[d] = true;
+  }
+  return success();
+}
+
 LogicalResult MakePartitionViewOp::verify() {
   auto src = cast<TensorViewType>(getSource().getType());
   auto res = cast<TensorViewType>(getResult().getType());
@@ -148,10 +191,9 @@ LogicalResult MakePartitionViewOp::verify() {
   int64_t rank = res.getRank();
   if (static_cast<int64_t>(enc.getTile().size()) != rank)
     return emitOpError("partition tile rank must match the view rank");
-  for (int64_t d : enc.getDimMap())
-    if (d < 0 || d >= rank)
-      return emitOpError("dim_map entry ")
-             << d << " out of range [0, " << rank << ")";
+  if (failed(verifyDimMapPermutation(*this, enc.getDimMap(), rank,
+                                     "partition view")))
+    return failure();
   return success();
 }
 
@@ -166,10 +208,9 @@ LogicalResult MakeStridedViewOp::verify() {
   int64_t rank = res.getRank();
   if (static_cast<int64_t>(enc.getTile().size()) != rank)
     return emitOpError("strided tile rank must match the view rank");
-  for (int64_t d : enc.getDimMap())
-    if (d < 0 || d >= rank)
-      return emitOpError("dim_map entry ")
-             << d << " out of range [0, " << rank << ")";
+  if (failed(verifyDimMapPermutation(*this, enc.getDimMap(), rank,
+                                     "strided view")))
+    return failure();
   return success();
 }
 

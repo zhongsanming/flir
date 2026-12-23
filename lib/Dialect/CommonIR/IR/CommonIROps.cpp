@@ -1169,9 +1169,88 @@ void CopyOp::print(OpAsmPrinter &p) {
 // LoadOp
 //===----------------------------------------------------------------------===//
 
+static LogicalResult verifyTensorViewAccess(Operation *op, Value view,
+                                            Type payloadType,
+                                            ValueRange indices,
+                                            StringRef opName,
+                                            StringRef payloadRole) {
+  auto viewTy =
+      dyn_cast<mlir::triton::tv::TensorViewType>(view.getType());
+  if (!viewTy)
+    return success();
+  Attribute encoding = viewTy.getEncoding();
+  if (!encoding)
+    return op->emitOpError()
+           << opName << " TensorView endpoint must carry an encoding";
+  SmallVector<int64_t> tile;
+  SmallVector<int64_t> sparseDims;
+  if (auto pv = dyn_cast<mlir::triton::tv::PartitionViewAttr>(encoding)) {
+    tile.assign(pv.getTile().begin(), pv.getTile().end());
+  } else if (auto sv =
+                 dyn_cast<mlir::triton::tv::StridedViewAttr>(encoding)) {
+    tile.assign(sv.getTile().begin(), sv.getTile().end());
+  } else if (auto gs =
+                 dyn_cast<mlir::triton::tv::GatherScatterViewAttr>(encoding)) {
+    tile.assign(gs.getTile().begin(), gs.getTile().end());
+    sparseDims.assign(gs.getSparseDim().begin(), gs.getSparseDim().end());
+  } else {
+    return op->emitOpError()
+           << opName << " TensorView endpoint has an unsupported encoding";
+  }
+  if (tile.size() != viewTy.getRank())
+    return op->emitOpError()
+           << opName << " TensorView encoding tile rank must match view rank";
+  if (indices.size() != tile.size())
+    return op->emitOpError()
+           << opName << " expects " << tile.size()
+           << " TensorView indices but got " << indices.size();
+  for (unsigned dim = 0; dim < indices.size(); ++dim) {
+    bool sparse = llvm::is_contained(sparseDims, static_cast<int64_t>(dim));
+    Type idxTy = indices[dim].getType();
+    if (sparse) {
+      auto idxTensor = dyn_cast<RankedTensorType>(idxTy);
+      if (!idxTensor || idxTensor.getRank() != 1)
+        return op->emitOpError()
+               << opName << " sparse index for dimension " << dim
+               << " must be a rank-1 tensor";
+      Type elemTy = idxTensor.getElementType();
+      if (!elemTy.isIntOrIndex())
+        return op->emitOpError()
+               << opName << " sparse index for dimension " << dim
+               << " must have an integer element type";
+      if (!idxTensor.hasStaticShape() || idxTensor.getDimSize(0) != tile[dim])
+        return op->emitOpError()
+               << opName << " sparse index for dimension " << dim
+               << " must have static shape [" << tile[dim] << "]";
+    } else if (!idxTy.isIndex()) {
+      return op->emitOpError()
+             << opName << " dense index for dimension " << dim
+             << " must be a scalar index";
+    }
+  }
+  auto payload = dyn_cast<RankedTensorType>(payloadType);
+  if (!payload)
+    return op->emitOpError()
+           << opName << " TensorView " << payloadRole
+           << " must be a ranked tensor";
+  if (payload.getRank() != static_cast<int64_t>(tile.size()) ||
+      !llvm::equal(payload.getShape(), ArrayRef<int64_t>(tile)))
+    return op->emitOpError()
+           << opName << " TensorView " << payloadRole
+           << " shape must match the view tile shape";
+  if (payload.getElementType() != viewTy.getElementType())
+    return op->emitOpError()
+           << opName << " TensorView " << payloadRole
+           << " element type must match the view element type";
+  return success();
+}
+
 LogicalResult LoadOp::verify() {
   if (failed(rejectPredicateBufferAccess(*this, getSrc(), "load source")) ||
       failed(rejectPredicateBufferAccess(*this, getResult(), "load result")))
+    return failure();
+  if (failed(verifyTensorViewAccess(*this, getSrc(), getResult().getType(),
+                                    getIndices(), "tile.load", "result")))
     return failure();
   return success();
 }
@@ -1236,6 +1315,9 @@ ParseResult LoadOp::parse(OpAsmParser &parser, OperationState &result) {
 LogicalResult StoreOp::verify() {
   if (failed(rejectPredicateBufferAccess(*this, getSrc(), "store source")) ||
       failed(rejectPredicateBufferAccess(*this, getDst(), "store destination")))
+    return failure();
+  if (failed(verifyTensorViewAccess(*this, getDst(), getSrc().getType(),
+                                    getIndices(), "tile.store", "source")))
     return failure();
   return success();
 }
